@@ -132,6 +132,9 @@ def main() -> None:
     port = free_port()
     name = f"onesmcp-memory-check-{os.getpid()}"
     data_dir = Path(tempfile.mkdtemp(prefix="onesmcp-memory-data-"))
+    # Контейнер работает под uid 10001. Временный каталог создаётся под
+    # пользователем CI (0700), и без этого базу в нём создать нельзя.
+    data_dir.chmod(0o777)
     base = f"http://127.0.0.1:{port}"
 
     print(f"ok   образ: {args.image}")
@@ -168,6 +171,21 @@ def main() -> None:
         if not db_file.is_file():
             raise SystemExit(f"база не появилась в томе: {data_dir}")
         print(f"ok   том: {db_file} ({db_file.stat().st_size} байт)")
+    except BaseException:
+        # Без этого при падении видно только «connection refused», а причина
+        # остаётся в логах контейнера, который сейчас будет удалён.
+        print("\n--- состояние контейнера ---", file=sys.stderr)
+        state = docker(
+            "inspect",
+            "-f",
+            "{{.State.Status}} exit={{.State.ExitCode}} err={{.State.Error}}",
+            name,
+            check=False,
+        )
+        print((state.stdout or state.stderr).strip(), file=sys.stderr)
+        logs = docker("logs", "--tail", "100", name, check=False)
+        print((logs.stdout or "") + (logs.stderr or ""), file=sys.stderr)
+        raise
     finally:
         docker("rm", "-f", name, check=False)
         shutil.rmtree(data_dir, ignore_errors=True)
