@@ -1,5 +1,18 @@
 # История изменений
 
+## 0.1.1 — 2026-12-10
+
+Постоянный запуск на Windows.
+
+- `python -m onesmcp_memory.winservice install` ставит службу `onesmcp-memory`
+  с автозапуском и перезапуском дочернего процесса после аварии;
+- настройки — в `%PROGRAMDATA%\onesmcp-memory\service.json`, база — в
+  ProgramData (служба работает под LocalSystem), журнал — `memory.log` с
+  ротацией на 5 МБ;
+- `ensure_python_service()` кладёт `pythonservice.exe` в корень окружения:
+  без этой копии SCM не запускает службу (ошибка 1053);
+- `pywin32` объявлен зависимостью для Windows.
+
 ## 0.1.0 — 2026-12-10
 
 Первая версия службы памяти уроков агента.

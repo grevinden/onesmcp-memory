@@ -46,6 +46,33 @@ uv run onesmcp-memory
 }
 ```
 
+## Постоянный запуск на Windows
+
+Служба ставится из каталога проекта (нужны права администратора):
+
+```bash
+uv sync
+.venv\Scripts\python.exe -m onesmcp_memory.winservice install ^
+  --embeddings-url http://127.0.0.1:60174
+```
+
+По умолчанию база — `%PROGRAMDATA%\onesmcp-memory\memory.db`, журнал —
+`%PROGRAMDATA%\onesmcp-memory\memory.log`, порт — `49510`. Настройки лежат в
+`%PROGRAMDATA%\onesmcp-memory\service.json`; меняются флагами `install`
+(например `--colbert-max-tokens 128`) и переустановкой службы.
+
+Управление:
+
+```powershell
+Restart-Service onesmcp-memory
+Get-Service onesmcp-memory
+.venv\Scripts\python.exe -m onesmcp_memory.winservice remove
+```
+
+Служба работает под LocalSystem, поэтому её база и журнал — в ProgramData, а не
+в профиле пользователя. Дочерний процесс перезапускается через 5 секунд после
+аварийного завершения.
+
 ## Инструменты
 
 | Инструмент | Что делает |

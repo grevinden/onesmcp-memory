@@ -463,6 +463,7 @@ dependencies = [
     { name = "httpx" },
     { name = "mcp" },
     { name = "numpy" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "starlette" },
 ]
 
@@ -479,6 +480,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "numpy", specifier = ">=2.0,<3" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=306" },
     { name = "starlette", specifier = ">=0.40" },
 ]
 

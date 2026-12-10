@@ -16,6 +16,7 @@ dependencies = [
     "numpy>=2.0,<3",
     "anyio>=4.4,<5",
     "starlette>=0.40",
+    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 [project.scripts]

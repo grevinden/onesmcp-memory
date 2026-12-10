@@ -1,0 +1,121 @@
+"""Служба Windows: конфигурация, окружение ребёнка и журнал."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from onesmcp_memory import winservice
+
+
+@pytest.fixture
+def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(winservice, "CONFIG_PATH", tmp_path / "service.json")
+    monkeypatch.setattr(winservice, "LOG_PATH", tmp_path / "memory.log")
+    return tmp_path
+
+
+def test_config_roundtrip(paths: Path):
+    config = {
+        "db_path": str(paths / "memory.db"),
+        "embeddings_url": "http://127.0.0.1:60175",
+        "host": "127.0.0.1",
+        "port": 49510,
+        "colbert_max_tokens": 512,
+    }
+
+    winservice.save_config(config)
+
+    assert winservice.load_config() == config
+    assert winservice.CONFIG_PATH.read_text(encoding="utf-8").endswith("\n")
+
+
+def test_child_environment_has_only_memory_settings(paths: Path):
+    config = {
+        "db_path": str(paths / "memory.db"),
+        "embeddings_url": "http://127.0.0.1:60174/",
+        "host": "0.0.0.0",
+        "port": 50000,
+        "colbert_max_tokens": 128,
+    }
+
+    env = winservice.child_environment(config)
+
+    assert env["ONESMCP_MEMORY_DB_PATH"] == config["db_path"]
+    assert env["ONESMCP_MEMORY_EMBEDDINGS_URL"] == "http://127.0.0.1:60174/"
+    assert env["ONESMCP_MEMORY_HOST"] == "0.0.0.0"
+    assert env["ONESMCP_MEMORY_PORT"] == "50000"
+    assert env["ONESMCP_MEMORY_COLBERT_MAX_TOKENS"] == "128"
+    assert env["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_child_environment_defaults(paths: Path):
+    env = winservice.child_environment({"db_path": "base.db"})
+
+    assert env["ONESMCP_MEMORY_EMBEDDINGS_URL"] == "http://127.0.0.1:60174"
+    assert env["ONESMCP_MEMORY_PORT"] == "49510"
+    assert env["ONESMCP_MEMORY_COLBERT_MAX_TOKENS"] == "256"
+
+
+def test_build_command_runs_cli():
+    command = winservice.build_command({})
+
+    assert command[1:] == ["-m", "onesmcp_memory.cli"]
+    assert Path(command[0]).name.lower().startswith("python")
+
+
+def test_default_db_is_under_programdata():
+    db = winservice.default_service_db()
+
+    assert db.name == "memory.db"
+    assert "onesmcp-memory" in str(db)
+    assert "AppData" not in str(db)
+
+
+def test_service_environment_contains_project_and_python():
+    env = winservice.service_environment()
+
+    joined = "\n".join(env)
+    assert "PYTHONPATH=" in joined
+    assert str(Path(winservice.__file__).resolve().parents[1]) in joined
+    assert "PYTHONIOENCODING=utf-8" in env
+
+
+def test_open_log_rotates_big_file(paths: Path):
+    winservice.LOG_PATH.write_bytes(b"x" * (winservice.LOG_LIMIT + 1))
+
+    with winservice.open_log() as log:
+        log.write(b"new line\n")
+
+    rotated = winservice.LOG_PATH.with_suffix(".log.1")
+    assert rotated.exists()
+    assert winservice.LOG_PATH.read_bytes() == b"new line\n"
+
+
+def test_ensure_python_service_copies_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    prefix = tmp_path / "venv"
+    site = tmp_path / "site"
+    (site / "win32").mkdir(parents=True)
+    (site / "win32" / "pythonservice.exe").write_bytes(b"exe")
+    monkeypatch.setattr(winservice.sys, "prefix", str(prefix))
+    monkeypatch.setattr(
+        winservice.sysconfig,
+        "get_paths",
+        lambda: {"purelib": str(site)},
+    )
+
+    target = winservice.ensure_python_service()
+
+    assert target == prefix / "pythonservice.exe"
+    assert target.read_bytes() == b"exe"
+    # Повторный вызов ничего не ломает.
+    assert winservice.ensure_python_service() == target
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="служба только для Windows")
+def test_service_class_is_declared():
+    assert winservice.MemoryService._svc_name_ == "onesmcp-memory"
+    assert "MCP" in winservice.MemoryService._svc_description_
