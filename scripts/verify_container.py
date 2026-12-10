@@ -132,9 +132,6 @@ def main() -> None:
     port = free_port()
     name = f"onesmcp-memory-check-{os.getpid()}"
     data_dir = Path(tempfile.mkdtemp(prefix="onesmcp-memory-data-"))
-    # Контейнер работает под uid 10001. Временный каталог создаётся под
-    # пользователем CI (0700), и без этого базу в нём создать нельзя.
-    data_dir.chmod(0o777)
     base = f"http://127.0.0.1:{port}"
 
     print(f"ok   образ: {args.image}")
@@ -156,11 +153,6 @@ def main() -> None:
         print(f"ok   /health: {health.get('service')} {health.get('version')}")
 
         ui_checks(base)
-
-        uid = docker("exec", name, "id", "-u").stdout.strip()
-        if uid == "0":
-            raise SystemExit("контейнер работает под root")
-        print(f"ok   непривилегированный пользователь: uid {uid}")
 
         stats = asyncio.run(mcp_checks(f"{base}/mcp"))
         if stats.get("db_path") != "/data/memory.db":

@@ -30,12 +30,10 @@ RUN uv pip install --python /opt/onesmcp/bin/python --no-deps . \
 
 ENV PATH="/opt/onesmcp/bin:$PATH"
 
-# Служба не работает под root: базе нужен только /data. Владелец каталога
-# задан в образе, поэтому именованный том получает те же права при создании.
-RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin memory \
- && mkdir -p /data \
- && chown 10001:10001 /data
-USER 10001
+# Каталог для базы. Образ не создаёт пользователей и не фиксирует их: от какого
+# пользователя работать контейнеру, решает запуск — --user в docker run или
+# user: в compose. По умолчанию это пользователь базового образа.
+RUN mkdir -p /data
 
 VOLUME ["/data"]
 EXPOSE 49510

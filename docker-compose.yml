@@ -7,7 +7,7 @@
 # раскомментируйте `build: .` и закомментируйте `image:`.
 services:
   memory:
-    image: ghcr.io/grevinden/onesmcp-memory:0.4.0
+    image: ghcr.io/grevinden/onesmcp-memory:0.4.1
     # build: .
     container_name: onesmcp-memory
     restart: unless-stopped
@@ -23,7 +23,8 @@ services:
       ONESMCP_MEMORY_EMBEDDINGS_URL: http://onesmcp-embeddings:60174
       ONESMCP_MEMORY_COLBERT_MAX_TOKENS: "256"
     volumes:
-      # Именованный том наследует владельца /data (uid 10001) из образа.
+      # Пользователя для службы выбирает запуск: user: в compose или --user в
+      # docker run. Том или bind-каталог нужно подготовить под него заранее.
       # База на NFS/SMB не поддерживается: SQLite требует локальный диск.
       - memory-data:/data
     # networks: [onesmcp]  # сеть, в которой живёт вычислитель

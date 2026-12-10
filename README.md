@@ -48,7 +48,7 @@ docker run -d --name onesmcp-memory \
   -p 127.0.0.1:49510:49510 \
   -v memory-data:/data \
   -e ONESMCP_MEMORY_EMBEDDINGS_URL=http://onesmcp-embeddings:60174 \
-  ghcr.io/grevinden/onesmcp-memory:0.4.0
+  ghcr.io/grevinden/onesmcp-memory:0.4.1
 ```
 
 Или через `docker-compose.yml` из репозитория:
@@ -61,9 +61,9 @@ docker compose up -d
 
 - база лежит в томе `/data` (`/data/memory.db`), том должен быть локальным
   диском: SQLite на NFS/SMB не поддерживается;
-- контейнер работает под uid `10001`, поэтому именованный том получает права
-  из образа, а для bind-mount каталог нужно отдать этому пользователю:
-  `mkdir -p /srv/memory && chown 10001:10001 /srv/memory`;
+- образ не создаёт пользователей и не выбирает, от какого пользователя работать
+  службе: это решает запуск — `--user` в `docker run` или `user:` в compose.
+  Права на том или bind-каталог нужно готовить под выбранного пользователя;
 - адрес вычислителя задаётся `ONESMCP_MEMORY_EMBEDDINGS_URL`: имя контейнера в
   общей docker-сети, `http://host.docker.internal:60174` для службы на хосте
   или обычный IP;
@@ -75,11 +75,11 @@ docker compose up -d
 Живая проверка образа (нужен Docker; вычислитель не требуется):
 
 ```bash
-uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.4.0
+uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.4.1
 ```
 
 Скрипт поднимает контейнер, ждёт `/health`, подключается MCP-клиентом, проверяет
-восемь инструментов, непривилегированного пользователя и появление базы в томе.
+восемь инструментов и появление базы в томе.
 
 ## Подключение к агенту
 
