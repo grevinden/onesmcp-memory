@@ -15,7 +15,6 @@ LESSON = LessonInput(
     action="Открыл реквизиты",
     outcome="Склад был пуст",
     tags=("1С", "проведение"),
-    source="тест",
 )
 
 

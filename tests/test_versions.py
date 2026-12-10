@@ -19,7 +19,6 @@ LESSON = {
     "action": "Открыл реквизиты",
     "outcome": "Склад был пуст",
     "tags": ["1С", "проведение"],
-    "source": "test",
 }
 
 
@@ -54,7 +53,6 @@ async def test_unchanged_update_does_not_create_version(
         action=LESSON["action"],
         outcome=LESSON["outcome"],
         tags=LESSON["tags"],
-        source=LESSON["source"],
     )
 
     assert result["updated"] is False

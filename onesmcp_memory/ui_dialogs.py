@@ -69,43 +69,85 @@ def open_lesson_form(service, lesson: dict | None = None, *, on_saved=None) -> N
             .props("outlined autogrow counter maxlength=4000")
             .classes("w-full")
         )
-        with ui.element("div").classes("grid grid-cols-1 md:grid-cols-3 gap-3 w-full"):
-            situation_input = (
-                ui.textarea("Ситуация", value=(lesson or {}).get("situation", ""))
-                .props("outlined autogrow")
-                .classes("w-full")
+        with ui.row().classes("w-full no-wrap items-start gap-4"):
+            with ui.tabs().props("vertical dense no-caps").classes("shrink-0") as detail_tabs:
+                situation_tab = ui.tab("Ситуация", icon="help_outline")
+                action_tab = ui.tab("Действие", icon="construction")
+                outcome_tab = ui.tab("Результат", icon="flag")
+            with ui.tab_panels(detail_tabs, value=situation_tab).classes("col-grow"):
+                with ui.tab_panel(situation_tab):
+                    situation_input = (
+                        ui.textarea("Ситуация", value=(lesson or {}).get("situation", ""))
+                        .props("outlined autogrow")
+                        .classes("w-full")
+                    )
+                with ui.tab_panel(action_tab):
+                    action_input = (
+                        ui.textarea("Действие", value=(lesson or {}).get("action", ""))
+                        .props("outlined autogrow")
+                        .classes("w-full")
+                    )
+                with ui.tab_panel(outcome_tab):
+                    outcome_input = (
+                        ui.textarea("Результат", value=(lesson or {}).get("outcome", ""))
+                        .props("outlined autogrow")
+                        .classes("w-full")
+                    )
+        tags_select = (
+            ui.select(
+                tags,
+                label="Метки",
+                value=list((lesson or {}).get("tags", [])),
+                multiple=True,
+                with_input=True,
+                new_value_mode="add-unique",
             )
-            action_input = (
-                ui.textarea("Действие", value=(lesson or {}).get("action", ""))
-                .props("outlined autogrow")
-                .classes("w-full")
-            )
-            outcome_input = (
-                ui.textarea("Результат", value=(lesson or {}).get("outcome", ""))
-                .props("outlined autogrow")
-                .classes("w-full")
-            )
-        with ui.row().classes("w-full gap-3 no-wrap items-start"):
-            tags_select = (
-                ui.select(
-                    tags,
-                    label="Метки",
-                    value=list((lesson or {}).get("tags", [])),
-                    multiple=True,
-                    with_input=True,
-                    new_value_mode="add-unique",
-                )
-                .props("outlined dense use-chips")
-                .classes("col-grow")
-            )
-            source_input = (
-                ui.input("Источник", value=(lesson or {}).get("source", ""))
-                .props("outlined dense maxlength=500")
-                .classes("w-64")
-            )
+            .props("outlined dense use-chips")
+            .classes("w-full")
+        )
         ui.label("Новую метку подтвердите Enter — без этого она не добавится").classes(
             "muted"
         ).style("font-size:11px;margin-top:-6px")
+
+        with ui.row().classes("items-center gap-2").style("margin-top:2px"):
+            ui.label("Ссылки").classes("field-label")
+            ui.label(
+                "связанные интернет-ресурсы — адрес и короткое описание"
+            ).classes("muted").style("font-size:11.5px")
+        links_box = ui.column().classes("w-full gap-2")
+        links_rows: list[dict[str, ui.input]] = []
+
+        def add_link_row(url: str = "", description: str = "") -> None:
+            with links_box:
+                holder = ui.row().classes("w-full gap-2 no-wrap items-center")
+                with holder:
+                    url_input = (
+                        ui.input("Адрес", value=url)
+                        .props("outlined dense maxlength=2000")
+                        .classes("col-grow")
+                    )
+                    description_input = (
+                        ui.input("Описание", value=description)
+                        .props("outlined dense maxlength=500")
+                        .classes("w-56")
+                    )
+                    entry = {"url": url_input, "description": description_input}
+                    links_rows.append(entry)
+
+                    def remove() -> None:
+                        if entry in links_rows:
+                            links_rows.remove(entry)
+                        holder.delete()
+
+                    ui.button(icon="close", on_click=remove).props(
+                        "flat round dense"
+                    ).tooltip("Убрать ссылку")
+
+        for link in (lesson or {}).get("links", []):
+            add_link_row(link.get("url", ""), link.get("description", ""))
+        ui.button("Добавить ссылку", icon="add_link", on_click=lambda: add_link_row()).props(
+            "flat dense color=primary"
+        )
 
         error = _error_line()
 
@@ -131,7 +173,14 @@ def open_lesson_form(service, lesson: dict | None = None, *, on_saved=None) -> N
                 "action": (action_input.value or "").strip(),
                 "outcome": (outcome_input.value or "").strip(),
                 "tags": list(tags_select.value or []),
-                "source": (source_input.value or "").strip(),
+                "links": [
+                    {
+                        "url": (entry["url"].value or "").strip(),
+                        "description": (entry["description"].value or "").strip(),
+                    }
+                    for entry in links_rows
+                    if (entry["url"].value or "").strip()
+                ],
             }
             try:
                 if editing:
@@ -198,8 +247,7 @@ async def open_lesson_detail(service, lesson_id: int, *, on_changed=None) -> Non
         ):
             if payload.get(key):
                 _detail_field(title, payload[key])
-        if payload.get("source"):
-            _detail_field("Источник", payload["source"])
+        _links_block(payload.get("links") or [])
 
         with ui.row().classes("w-full gap-4 items-center").style("margin-top:6px"):
             ui.label(f"создан: {fmt_dt(payload['created_at'])}").classes("muted").style("font-size:12px")
@@ -283,12 +331,31 @@ def _revision_body(revision: dict) -> None:
         ("situation", "Ситуация"),
         ("action", "Действие"),
         ("outcome", "Результат"),
-        ("source", "Источник"),
     ):
         if revision.get(key):
             with ui.column().classes("gap-0 w-full"):
                 ui.label(title).classes("field-label")
                 ui.label(revision[key]).classes("field-text")
+    _links_block(revision.get("links") or [])
+
+
+def _links_block(links: list[dict]) -> None:
+    """Связанные интернет-ресурсы: описание — ссылкой, адрес — подписью."""
+    if not links:
+        return
+    with ui.column().classes("gap-1 w-full"):
+        ui.label("Ссылки").classes("field-label")
+        for link in links:
+            url = str(link.get("url") or "")
+            description = str(link.get("description") or "")
+            with ui.row().classes("w-full no-wrap items-start gap-2"):
+                ui.icon("link").style(
+                    "font-size:16px;color:var(--muted);margin-top:2px"
+                )
+                with ui.column().classes("gap-0"):
+                    ui.link(description or url, url, new_tab=True).classes("source-link")
+                    if description:
+                        ui.label(url).classes("source-url")
 
 
 def open_delete_dialog(service, lesson: dict, *, on_deleted=None) -> None:

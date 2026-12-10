@@ -83,7 +83,6 @@ async def test_add_search_get_delete_through_tools(built):
             "action": "Открыл реквизиты",
             "outcome": "Склад был пуст",
             "tags": ["1С"],
-            "source": "тест",
         },
     )
     lesson_id = added.structured_content["id"]

@@ -25,7 +25,10 @@ INSTRUCTIONS = (
     "не сохраняй. Если урок оказался неверным, неполным или неточным — исправь "
     "его через memory_update_lesson; прежняя версия остаётся в истории, у правки "
     "есть дата (created_at — создание, updated_at — последнее изменение), "
-    "историю смотри через memory_history. Если инструмент памяти вернул ошибку "
+    "историю смотри через memory_history. Если к уроку относятся полезные "
+    "интернет-ресурсы — источник урока или, наоборот, то, что стоит изучить "
+    "дальше, — добавь их в links с коротким описанием. Если инструмент памяти "
+    "вернул ошибку "
     "или в ответе поиска есть degraded — обязательно скажи об этом пользователю: "
     "что именно не сработало и что это значит. Не выдавай неполный результат "
     "за полный и не скрывай причину."
@@ -55,7 +58,8 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         description=(
             "Сохранить урок в память. Обязательны title и lesson (вывод). "
             "situation — что было, action — что сделал, outcome — что получилось. "
-            "tags — короткие метки для фильтра. Если такой урок уже есть, "
+            "tags — короткие метки для фильтра. links — связанные интернет-ресурсы: "
+            "[{url, description}], только http(s). Если такой урок уже есть, "
             "вернётся duplicate=true и существующий id. Сохраняй уроки сам, "
             "когда задача дала проверяемый вывод на будущее. Секреты не сохранять."
         ),
@@ -67,7 +71,7 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         action: str = "",
         outcome: str = "",
         tags: list[str] | None = None,
-        source: str = "",
+        links: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         return await service.add_lesson(
             title=title,
@@ -76,7 +80,7 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
             action=action,
             outcome=outcome,
             tags=tags,
-            source=source,
+            links=links,
         )
 
     @server.tool(
@@ -121,7 +125,8 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
             "Исправить урок по id: переданные поля заменяются, остальные "
             "остаются как были. Векторы пересчитываются. Прежняя версия "
             "сохраняется в истории с датой. Пустая строка очищает поле; "
-            "чтобы не менять — не передавай его. Если значения совпадают, "
+            "чтобы не менять — не передавай его. links заменяет список ссылок "
+            "целиком; [] очищает. Если значения совпадают, "
             "вернётся unchanged=true и версия не создаётся."
         ),
     )
@@ -133,7 +138,7 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         action: str | None = None,
         outcome: str | None = None,
         tags: list[str] | None = None,
-        source: str | None = None,
+        links: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         return await service.update_lesson(
             id,
@@ -143,7 +148,7 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
             action=action,
             outcome=outcome,
             tags=tags,
-            source=source,
+            links=links,
         )
 
     @server.tool(

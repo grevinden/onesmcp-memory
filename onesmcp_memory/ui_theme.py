@@ -260,6 +260,10 @@ body {
   color: var(--muted); font-weight: 700; }
 .field-text { font-size: 13.5px; line-height: 1.58; white-space: pre-wrap; }
 .field-strong { font-size: 15px; font-weight: 570; }
+.source-link { font-size: 13.5px; font-weight: 560; color: var(--brand);
+  text-decoration: none; overflow-wrap: anywhere; }
+.source-link:hover { text-decoration: underline; }
+.source-url { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 
 .search-panel {
   background: linear-gradient(120deg, rgba(14, 116, 144, .07), rgba(124, 58, 237, .05)), var(--panel);
@@ -347,7 +351,7 @@ def shell(
 ) -> Iterator[None]:
     """Общая оболочка: навигация, шапка, заголовок страницы."""
     install_theme()
-    dark = ui.dark_mode(value=False)
+    dark = ui.dark_mode(value=_dark_preference())
 
     with ui.left_drawer(value=None).classes("app-drawer").props("width=264") as drawer:
         with ui.element("div").classes("brand"):
@@ -388,10 +392,10 @@ def shell(
                 ui.element("span").classes("dot")
                 ui.label("онлайн")
             theme_button = ui.button(
-                icon="dark_mode",
+                icon="light_mode" if dark.value else "dark_mode",
                 on_click=lambda: _toggle_theme(dark, theme_button),
             ).props("flat round dense color=primary")
-            theme_button.tooltip("Тёмная тема")
+            _sync_theme_button(dark, theme_button)
             with ui.element("div").classes("avatar-chip"):
                 ui.icon("person", size="18px")
 
@@ -423,8 +427,25 @@ def _quote(value: str) -> str:
 
 def _toggle_theme(dark, button) -> None:
     dark.toggle()
+    _sync_theme_button(dark, button)
+    # Выбор темы переживает переход по страницам и перезапуск службы: cookie
+    # читается при построении каждой страницы, localStorage тут не нужен.
+    ui.run_javascript(
+        "document.cookie = 'dark_mode="
+        + ("1" if dark.value else "0")
+        + ";path=/;max-age=31536000;SameSite=Lax'"
+    )
+
+
+def _sync_theme_button(dark, button) -> None:
     button.props(f"icon={'light_mode' if dark.value else 'dark_mode'}")
     button.tooltip("Светлая тема" if dark.value else "Тёмная тема")
+
+
+def _dark_preference() -> bool:
+    """Тёмная тема включена? Ответ хранится в cookie браузера."""
+    request = ui.context.client.request
+    return bool(request is not None and request.cookies.get("dark_mode") == "1")
 
 
 def metric_card(icon: str, value: str, label: str, note: str = "", tone: str = "cyan") -> None:

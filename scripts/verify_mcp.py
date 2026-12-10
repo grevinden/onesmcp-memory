@@ -73,7 +73,12 @@ async def main() -> int:
                 "action": "Подключились как MCP-клиент.",
                 "outcome": "Инструмент ответил.",
                 "tags": ["проверка"],
-                "source": "verify_mcp",
+                "links": [
+                    {
+                        "url": "https://modelcontextprotocol.io",
+                        "description": "Документация MCP",
+                    }
+                ],
             },
         )
         payload = added.structured_content
@@ -91,6 +96,16 @@ async def main() -> int:
         check(
             bool(result["results"]) and result["results"][0]["id"] == lesson_id,
             "поиск нашёл добавленный урок",
+        )
+        check(
+            result["results"][0].get("links")
+            == [
+                {
+                    "url": "https://modelcontextprotocol.io",
+                    "description": "Документация MCP",
+                }
+            ],
+            "ссылки вернулись в результате поиска",
         )
 
         updated = await client.call_tool(

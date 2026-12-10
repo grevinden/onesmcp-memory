@@ -18,9 +18,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .models import Lesson, LessonInput, VectorSet
+from .models import Lesson, LessonInput, Link, VectorSet
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS lessons (
@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS lessons (
     outcome TEXT NOT NULL DEFAULT '',
     lesson TEXT NOT NULL,
     tags TEXT NOT NULL DEFAULT '[]',
-    source TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',  -- legacy 0.3.0: не читается и не пишется
+    links TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     embed_hash TEXT NOT NULL,
@@ -53,7 +54,8 @@ CREATE TABLE IF NOT EXISTS lesson_revisions (
     outcome TEXT NOT NULL DEFAULT '',
     lesson TEXT NOT NULL,
     tags TEXT NOT NULL DEFAULT '[]',
-    source TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',  -- legacy 0.3.0: не читается и не пишется
+    links TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     archived_at TEXT NOT NULL
@@ -111,8 +113,24 @@ class Store:
                     f"поддерживается {SCHEMA_VERSION}"
                 )
             self._con.executescript(_SCHEMA)
+            # Базы версий 1–2 приходят без колонки links: CREATE TABLE IF NOT
+            # EXISTS её не добавит, поэтому миграция — явная и проверяемая.
+            self._ensure_column("lessons", "links", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(
+                "lesson_revisions", "links", "TEXT NOT NULL DEFAULT '[]'"
+            )
             self._con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self._con.commit()
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        columns = {
+            row["name"]
+            for row in self._con.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in columns:
+            self._con.execute(
+                f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            )
 
     @property
     def version(self) -> int:
@@ -131,7 +149,7 @@ class Store:
             cursor = self._con.execute(
                 """
                 INSERT INTO lessons (
-                    title, situation, action, outcome, lesson, tags, source,
+                    title, situation, action, outcome, lesson, tags, links,
                     created_at, updated_at, embed_hash, representations,
                     dense, sparse, colbert, colbert_tokens, colbert_dim
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -163,7 +181,7 @@ class Store:
                 """
                 UPDATE lessons SET
                     title = ?, situation = ?, action = ?, outcome = ?, lesson = ?,
-                    tags = ?, source = ?, updated_at = ?, embed_hash = ?,
+                    tags = ?, links = ?, updated_at = ?, embed_hash = ?,
                     representations = ?, dense = ?, sparse = ?, colbert = ?,
                     colbert_tokens = ?, colbert_dim = ?
                 WHERE id = ?
@@ -181,7 +199,7 @@ class Store:
             """
             INSERT INTO lesson_revisions (
                 lesson_id, title, situation, action, outcome, lesson, tags,
-                source, created_at, updated_at, archived_at
+                links, created_at, updated_at, archived_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -192,7 +210,7 @@ class Store:
                 row["outcome"],
                 row["lesson"],
                 row["tags"],
-                row["source"],
+                row["links"],
                 row["created_at"],
                 row["updated_at"],
                 archived_at,
@@ -245,7 +263,7 @@ class Store:
             lesson.outcome,
             lesson.lesson,
             json.dumps(list(lesson.tags), ensure_ascii=False),
-            lesson.source,
+            json.dumps([link.as_dict() for link in lesson.links], ensure_ascii=False),
             now,
             now,
             embed_hash,
@@ -268,7 +286,10 @@ class Store:
             outcome=row["outcome"],
             lesson=row["lesson"],
             tags=tuple(json.loads(row["tags"])),
-            source=row["source"],
+            links=tuple(
+                Link(url=item.get("url", ""), description=item.get("description", ""))
+                for item in json.loads(row["links"] or "[]")
+            ),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -301,7 +322,7 @@ class Store:
             params.append(tag)
         if query:
             pattern = _like_pattern(query)
-            fields = ("title", "lesson", "situation", "action", "outcome", "source", "tags")
+            fields = ("title", "lesson", "situation", "action", "outcome", "tags", "links")
             conditions.append(
                 "("
                 + " OR ".join(
@@ -366,7 +387,7 @@ class Store:
                 "outcome": row["outcome"],
                 "lesson": row["lesson"],
                 "tags": list(json.loads(row["tags"])),
-                "source": row["source"],
+                "links": list(json.loads(row["links"] or "[]")),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "archived_at": row["archived_at"],
@@ -513,6 +534,5 @@ class Store:
                 action=lesson.action,
                 outcome=lesson.outcome,
                 tags=lesson.tags,
-                source=lesson.source,
             )
         )

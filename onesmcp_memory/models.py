@@ -10,6 +10,17 @@ from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
+class Link:
+    """Связанный интернет-ресурс: адрес и короткое описание, что там."""
+
+    url: str
+    description: str = ""
+
+    def as_dict(self) -> dict[str, str]:
+        return {"url": self.url, "description": self.description}
+
+
+@dataclass(frozen=True)
 class LessonInput:
     """Урок до сохранения: без id и времени, векторы считает служба."""
 
@@ -19,7 +30,7 @@ class LessonInput:
     action: str = ""
     outcome: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
-    source: str = ""
+    links: tuple[Link, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -33,9 +44,9 @@ class Lesson:
     action: str
     outcome: str
     tags: tuple[str, ...]
-    source: str
     created_at: str
     updated_at: str
+    links: tuple[Link, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -46,7 +57,7 @@ class Lesson:
             "action": self.action,
             "outcome": self.outcome,
             "tags": list(self.tags),
-            "source": self.source,
+            "links": [link.as_dict() for link in self.links],
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -91,8 +102,13 @@ def embedding_text(lesson: LessonInput) -> str:
     if lesson.outcome:
         parts.append(f"Результат: {lesson.outcome}")
     parts.append(f"Урок: {lesson.lesson}")
+    if lesson.links:
+        materials = []
+        for link in lesson.links:
+            materials.append(
+                f"{link.description} — {link.url}" if link.description else link.url
+            )
+        parts.append("Ссылки: " + "; ".join(materials))
     if lesson.tags:
         parts.append("Метки: " + ", ".join(lesson.tags))
-    if lesson.source:
-        parts.append(f"Источник: {lesson.source}")
     return "\n".join(parts)

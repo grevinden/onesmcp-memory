@@ -8,21 +8,24 @@ from __future__ import annotations
 
 import hashlib
 import time
+from urllib.parse import urlsplit
 
 import anyio
 
 from . import __version__
 from .config import Settings
-from .models import Lesson, LessonInput, VectorSet, embedding_text
+from .models import Lesson, LessonInput, Link, VectorSet, embedding_text
 from .search import Candidate, Searcher
 from .store import Store, utc_now
 from .vectors import EmbeddingsClient, EmbeddingsError
 
 MAX_TITLE = 300
 MAX_FIELD = 4000
-MAX_SOURCE = 500
 MAX_TAGS = 20
 MAX_TAG = 50
+MAX_LINKS = 20
+MAX_URL = 2000
+MAX_LINK_DESCRIPTION = 500
 MAX_QUERY = 2000
 MAX_LIMIT = 50
 
@@ -51,6 +54,46 @@ def _tags(tags: list[str] | None) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def _links(links: list[dict] | list[Link] | None) -> tuple[Link, ...]:
+    """Связанные интернет-ресурсы: только http(s), с коротким описанием.
+
+    Пустой адрес в списке пропускается: форма интерфейса присылает пустые
+    строки, и это не ошибка. Дубли по адресу схлопываются.
+    """
+    cleaned: list[Link] = []
+    seen: set[str] = set()
+    for item in links or []:
+        if isinstance(item, Link):
+            url, description = item.url, item.description
+        elif isinstance(item, dict):
+            url, description = item.get("url", ""), item.get("description", "")
+        else:
+            raise TypeError("links: каждая ссылка — объект {url, description}")
+        url = (url or "").strip()
+        description = (description or "").strip()
+        if not url:
+            continue
+        if len(url) > MAX_URL:
+            raise ValueError(f"ссылка длиннее {MAX_URL} символов: {url!r}")
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"ссылка должна начинаться с http:// или https://: {url!r}"
+            )
+        if len(description) > MAX_LINK_DESCRIPTION:
+            raise ValueError(
+                f"описание ссылки длиннее {MAX_LINK_DESCRIPTION} символов: {url!r}"
+            )
+        key = url.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(Link(url=url, description=description))
+    if len(cleaned) > MAX_LINKS:
+        raise ValueError(f"ссылок больше {MAX_LINKS}")
+    return tuple(cleaned)
+
+
 def _lesson_input(
     *,
     title: str,
@@ -59,7 +102,7 @@ def _lesson_input(
     action: str = "",
     outcome: str = "",
     tags: list[str] | None = None,
-    source: str = "",
+    links: list[dict] | list[Link] | None = None,
 ) -> LessonInput:
     return LessonInput(
         title=_text(title, name="title", limit=MAX_TITLE, required=True),
@@ -68,7 +111,7 @@ def _lesson_input(
         action=_text(action, name="action", limit=MAX_FIELD),
         outcome=_text(outcome, name="outcome", limit=MAX_FIELD),
         tags=_tags(tags),
-        source=_text(source, name="source", limit=MAX_SOURCE),
+        links=_links(links),
     )
 
 
@@ -85,7 +128,7 @@ def _as_input(lesson: Lesson) -> LessonInput:
         action=lesson.action,
         outcome=lesson.outcome,
         tags=lesson.tags,
-        source=lesson.source,
+        links=lesson.links,
     )
 
 
@@ -123,7 +166,7 @@ class MemoryService:
         action: str = "",
         outcome: str = "",
         tags: list[str] | None = None,
-        source: str = "",
+        links: list[dict] | list[Link] | None = None,
     ) -> dict:
         item = _lesson_input(
             title=title,
@@ -132,7 +175,7 @@ class MemoryService:
             action=action,
             outcome=outcome,
             tags=tags,
-            source=source,
+            links=links,
         )
         digest = _embed_hash(item)
         existing = self.store.find_by_hash(digest)
@@ -163,7 +206,7 @@ class MemoryService:
         action: str | None = None,
         outcome: str | None = None,
         tags: list[str] | None = None,
-        source: str | None = None,
+        links: list[dict] | list[Link] | None = None,
     ) -> dict:
         current = self.store.get(lesson_id)
         if current is None:
@@ -175,7 +218,7 @@ class MemoryService:
             action=current.action if action is None else action,
             outcome=current.outcome if outcome is None else outcome,
             tags=list(current.tags) if tags is None else tags,
-            source=current.source if source is None else source,
+            links=list(current.links) if links is None else links,
         )
         if merged == _as_input(current):
             # Ничего не изменилось: не тратим расчёт и не плодим версию.
@@ -274,7 +317,7 @@ class MemoryService:
                     action=lesson.action,
                     outcome=lesson.outcome,
                     tags=tags,
-                    source=lesson.source,
+                    links=lesson.links,
                 )
             )
         vectors, mode = await self._encode_texts([embedding_text(item) for item in inputs])
@@ -329,7 +372,7 @@ class MemoryService:
                     action=item.get("action", ""),
                     outcome=item.get("outcome", ""),
                     tags=item.get("tags"),
-                    source=item.get("source", ""),
+                    links=item.get("links"),
                 )
             except (ValueError, TypeError, AttributeError) as error:
                 errors.append({"index": index, "error": str(error)})
