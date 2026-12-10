@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "onesmcp-memory"
+description = "MCP-служба памяти уроков агента: SQLite, гибридный поиск dense + sparse + ColBERT и переранжирование"
+readme = "README.md"
+requires-python = ">=3.12"
+dynamic = ["version"]
+license = { text = "Proprietary" }
+authors = [{ name = "one-s-mcp" }]
+dependencies = [
+    "mcp>=2.3,<3",
+    "httpx>=0.28,<1",
+    "numpy>=2.0,<3",
+    "anyio>=4.4,<5",
+    "starlette>=0.40",
+]
+
+[project.scripts]
+onesmcp-memory = "onesmcp_memory.cli:main"
+
+[tool.hatch.version]
+path = "onesmcp_memory/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["onesmcp_memory"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]

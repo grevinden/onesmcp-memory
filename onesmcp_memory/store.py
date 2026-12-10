@@ -1,0 +1,377 @@
+"""Хранилище уроков: SQLite и векторы в BLOB.
+
+Векторы лежат рядом с текстом, а не в отдельном индексе: уроков тысячи, а не
+миллионы, и целостность «текст + его представления» важнее скорости записи.
+Dense хранится как float32, ColBERT — как float16: полтора-два знака точности
+для ранжирования достаточно, а объём вдвое меньше. Sparse — JSON: весов
+немного, зато формат читаем глазами.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+
+from .models import Lesson, LessonInput, VectorSet
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lessons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    situation TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    lesson TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    embed_hash TEXT NOT NULL,
+    representations TEXT NOT NULL,
+    dense BLOB NOT NULL,
+    sparse TEXT NOT NULL,
+    colbert BLOB,
+    colbert_tokens INTEGER NOT NULL DEFAULT 0,
+    colbert_dim INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_embed_hash ON lessons(embed_hash);
+CREATE INDEX IF NOT EXISTS idx_lessons_updated ON lessons(updated_at DESC, id DESC);
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Store:
+    """Потокобезопасное хранилище: одно соединение под замком.
+
+    MCP-сервер может звать инструменты из разных задач, поэтому соединение
+    открыто с ``check_same_thread=False``, а все обращения идут под замком.
+    Операции короткие; тяжёлый поиск считает ``search.py`` вне замка.
+    """
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        if str(self.path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._con = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._con.row_factory = sqlite3.Row
+        # SQLite lower() знает только ASCII: для кириллицы регистр не сложить.
+        # Своя функция делает сравнение меток регистронезависимым по-настоящему.
+        self._con.create_function(
+            "casefold",
+            1,
+            lambda value: value.casefold() if isinstance(value, str) else value,
+            deterministic=True,
+        )
+        self._con.execute("PRAGMA journal_mode=WAL")
+        self._con.execute("PRAGMA synchronous=NORMAL")
+        self._con.execute("PRAGMA busy_timeout=5000")
+        self._version = 0
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            version = self._con.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"база {self.path} новее службы: схема {version}, "
+                    f"поддерживается {SCHEMA_VERSION}"
+                )
+            self._con.executescript(_SCHEMA)
+            self._con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self._con.commit()
+
+    @property
+    def version(self) -> int:
+        """Счётчик изменений: по нему кэш поиска понимает, что устарел."""
+        return self._version
+
+    def close(self) -> None:
+        with self._lock:
+            self._con.close()
+
+    # ---------- запись ----------
+
+    def add(self, lesson: LessonInput, vector: VectorSet, embed_hash: str) -> int:
+        now = utc_now()
+        with self._lock:
+            cursor = self._con.execute(
+                """
+                INSERT INTO lessons (
+                    title, situation, action, outcome, lesson, tags, source,
+                    created_at, updated_at, embed_hash, representations,
+                    dense, sparse, colbert, colbert_tokens, colbert_dim
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                self._row_values(lesson, vector, embed_hash, now),
+            )
+            self._con.commit()
+            self._version += 1
+            return int(cursor.lastrowid)
+
+    def update(
+        self, lesson_id: int, lesson: LessonInput, vector: VectorSet, embed_hash: str
+    ) -> bool:
+        now = utc_now()
+        values = self._row_values(lesson, vector, embed_hash, now)
+        # created_at (values[7]) при обновлении не трогаем: дата создания
+        # остаётся прежней, меняется только updated_at (values[8]).
+        update_values = (*values[:7], *values[8:], lesson_id)
+        with self._lock:
+            cursor = self._con.execute(
+                """
+                UPDATE lessons SET
+                    title = ?, situation = ?, action = ?, outcome = ?, lesson = ?,
+                    tags = ?, source = ?, updated_at = ?, embed_hash = ?,
+                    representations = ?, dense = ?, sparse = ?, colbert = ?,
+                    colbert_tokens = ?, colbert_dim = ?
+                WHERE id = ?
+                """,
+                update_values,
+            )
+            if cursor.rowcount == 0:
+                return False
+            self._con.commit()
+            self._version += 1
+            return True
+
+    def delete(self, lesson_id: int) -> bool:
+        with self._lock:
+            cursor = self._con.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
+            if cursor.rowcount == 0:
+                return False
+            self._con.commit()
+            self._version += 1
+            return True
+
+    @staticmethod
+    def _row_values(
+        lesson: LessonInput, vector: VectorSet, embed_hash: str, now: str
+    ) -> tuple[object, ...]:
+        dense = np.asarray(vector.dense, dtype="<f4")
+        if dense.ndim != 1 or dense.size == 0:
+            raise ValueError("dense-вектор пуст")
+        if not np.all(np.isfinite(dense)):
+            raise ValueError("dense-вектор содержит нечисловые значения")
+        colbert = None
+        tokens = 0
+        dim = 0
+        if vector.colbert:
+            matrix = np.asarray(vector.colbert, dtype="<f4")
+            if matrix.ndim != 2 or matrix.shape[0] == 0 or matrix.shape[1] == 0:
+                raise ValueError("ColBERT-матрица пуста")
+            if not np.all(np.isfinite(matrix)):
+                raise ValueError("ColBERT-матрица содержит нечисловые значения")
+            tokens, dim = matrix.shape
+            colbert = matrix.astype("<f2").tobytes()
+        sparse = json.dumps(
+            {
+                "indices": [int(i) for i in vector.sparse_indices],
+                "values": [float(v) for v in vector.sparse_values],
+            },
+            separators=(",", ":"),
+        )
+        return (
+            lesson.title,
+            lesson.situation,
+            lesson.action,
+            lesson.outcome,
+            lesson.lesson,
+            json.dumps(list(lesson.tags), ensure_ascii=False),
+            lesson.source,
+            now,
+            now,
+            embed_hash,
+            ",".join(vector.representations),
+            dense.tobytes(),
+            sparse,
+            colbert,
+            tokens,
+            dim,
+        )
+
+    # ---------- чтение ----------
+
+    def _lesson(self, row: sqlite3.Row) -> Lesson:
+        return Lesson(
+            id=int(row["id"]),
+            title=row["title"],
+            situation=row["situation"],
+            action=row["action"],
+            outcome=row["outcome"],
+            lesson=row["lesson"],
+            tags=tuple(json.loads(row["tags"])),
+            source=row["source"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get(self, lesson_id: int) -> Lesson | None:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT * FROM lessons WHERE id = ?", (lesson_id,)
+            ).fetchone()
+        return self._lesson(row) if row else None
+
+    def find_by_hash(self, embed_hash: str) -> Lesson | None:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT * FROM lessons WHERE embed_hash = ? ORDER BY id LIMIT 1",
+                (embed_hash,),
+            ).fetchone()
+        return self._lesson(row) if row else None
+
+    def list(
+        self,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        tags: Iterable[str] | None = None,
+    ) -> list[Lesson]:
+        query = "SELECT * FROM lessons"
+        params: list[object] = []
+        conditions = []
+        for tag in tags or ():
+            conditions.append(
+                "EXISTS (SELECT 1 FROM json_each(lessons.tags) "
+                "WHERE casefold(json_each.value) = casefold(?))"
+            )
+            params.append(tag)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+        with self._lock:
+            rows = self._con.execute(query, params).fetchall()
+        return [self._lesson(row) for row in rows]
+
+    def count(self, tags: Iterable[str] | None = None) -> int:
+        query = "SELECT COUNT(*) FROM lessons"
+        params: list[object] = []
+        conditions = []
+        for tag in tags or ():
+            conditions.append(
+                "EXISTS (SELECT 1 FROM json_each(lessons.tags) "
+                "WHERE casefold(json_each.value) = casefold(?))"
+            )
+            params.append(tag)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        with self._lock:
+            return int(self._con.execute(query, params).fetchone()[0])
+
+    def representation_counts(self) -> dict[str, int]:
+        with self._lock:
+            row = self._con.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN dense IS NOT NULL AND length(dense) > 0
+                        THEN 1 ELSE 0 END) AS dense,
+                    SUM(CASE WHEN sparse IS NOT NULL AND sparse != ''
+                        THEN 1 ELSE 0 END) AS sparse,
+                    SUM(CASE WHEN colbert IS NOT NULL
+                        THEN 1 ELSE 0 END) AS colbert
+                FROM lessons
+                """
+            ).fetchone()
+        return {
+            "lessons": int(row["total"] or 0),
+            "dense": int(row["dense"] or 0),
+            "sparse": int(row["sparse"] or 0),
+            "colbert": int(row["colbert"] or 0),
+        }
+
+    def db_bytes(self) -> int:
+        if str(self.path) == ":memory:":
+            return 0
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(str(self.path) + suffix)
+            if candidate.exists():
+                total += os.path.getsize(candidate)
+        return total
+
+    # ---------- векторы для поиска ----------
+
+    def load_index(self) -> tuple[np.ndarray, np.ndarray, list[tuple], list[tuple[str, ...]]]:
+        """Все dense и sparse разом: они маленькие, иных путей нет.
+
+        Возвращает ``(ids, dense, sparse, tags)``; ColBERT сюда не входит —
+        он тяжёлый и читается только для отобранных кандидатов.
+        """
+        with self._lock:
+            rows = self._con.execute(
+                "SELECT id, dense, sparse, tags FROM lessons ORDER BY id"
+            ).fetchall()
+        ids = np.empty(len(rows), dtype=np.int64)
+        tags: list[tuple[str, ...]] = []
+        sparse: list[tuple[np.ndarray, np.ndarray]] = []
+        dense_rows: list[np.ndarray] = []
+        for position, row in enumerate(rows):
+            ids[position] = int(row["id"])
+            dense_rows.append(np.frombuffer(row["dense"], dtype="<f4"))
+            parsed = json.loads(row["sparse"])
+            sparse.append(
+                (
+                    np.asarray(parsed["indices"], dtype=np.int64),
+                    np.asarray(parsed["values"], dtype=np.float32),
+                )
+            )
+            tags.append(tuple(json.loads(row["tags"])))
+        if dense_rows:
+            dense = np.vstack(dense_rows)
+        else:
+            dense = np.empty((0, 0), dtype=np.float32)
+        return ids, dense, sparse, tags
+
+    def load_colbert(self, ids: Iterable[int]) -> dict[int, np.ndarray | None]:
+        wanted = [int(value) for value in ids]
+        if not wanted:
+            return {}
+        marks = ",".join("?" for _ in wanted)
+        with self._lock:
+            rows = self._con.execute(
+                f"SELECT id, colbert, colbert_tokens, colbert_dim "
+                f"FROM lessons WHERE id IN ({marks})",
+                wanted,
+            ).fetchall()
+        result: dict[int, np.ndarray | None] = {}
+        for row in rows:
+            blob = row["colbert"]
+            tokens = int(row["colbert_tokens"])
+            dim = int(row["colbert_dim"])
+            if blob is None or tokens == 0 or dim == 0:
+                result[int(row["id"])] = None
+                continue
+            result[int(row["id"])] = (
+                np.frombuffer(blob, dtype="<f2").reshape(tokens, dim).astype(np.float32)
+            )
+        return result
+
+    def text_for(self, lesson: Lesson) -> str:
+        """Тот же текст, что уходил в модель: по нему считает реранкер."""
+        from .models import embedding_text
+
+        return embedding_text(
+            LessonInput(
+                title=lesson.title,
+                lesson=lesson.lesson,
+                situation=lesson.situation,
+                action=lesson.action,
+                outcome=lesson.outcome,
+                tags=lesson.tags,
+                source=lesson.source,
+            )
+        )

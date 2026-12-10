@@ -1,0 +1,95 @@
+"""MCP-обёртка: имена инструментов, их вызовы и /health."""
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from onesmcp_memory.config import Settings
+from onesmcp_memory.server import INSTRUCTIONS, build_server
+from onesmcp_memory.service import MemoryService
+
+
+@pytest.fixture
+def built(settings: Settings, fake_client):
+    service = MemoryService(settings, client=fake_client)
+    server, _same = build_server(settings, service=service)
+    yield server, service
+    service.store.close()
+
+
+async def test_tools_are_registered(built):
+    server, _service = built
+
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    assert set(tools) == {
+        "memory_add_lesson",
+        "memory_search",
+        "memory_get_lesson",
+        "memory_update_lesson",
+        "memory_delete_lesson",
+        "memory_list_lessons",
+        "memory_stats",
+    }
+    assert "секрет" in tools["memory_add_lesson"].description.lower()
+    assert server.instructions == INSTRUCTIONS
+
+
+async def test_add_search_get_delete_through_tools(built):
+    server, _service = built
+
+    added = await server.call_tool(
+        "memory_add_lesson",
+        {
+            "title": "Ошибка проведения документа",
+            "lesson": "Проверять заполнение склада до проведения",
+            "situation": "Документ не проводится",
+            "action": "Открыл реквизиты",
+            "outcome": "Склад был пуст",
+            "tags": ["1С"],
+            "source": "тест",
+        },
+    )
+    lesson_id = added.structured_content["id"]
+
+    found = await server.call_tool(
+        "memory_search", {"query": "проведение документа", "limit": 3}
+    )
+    result = found.structured_content
+    assert result["results"][0]["id"] == lesson_id
+    assert result["mode"] == "dense+sparse+colbert+rerank"
+
+    fetched = await server.call_tool("memory_get_lesson", {"id": lesson_id})
+    assert fetched.structured_content["title"] == "Ошибка проведения документа"
+
+    listed = await server.call_tool("memory_list_lessons", {"limit": 5})
+    assert listed.structured_content["total"] == 1
+
+    stats = await server.call_tool("memory_stats", {})
+    assert stats.structured_content["lessons"] == 1
+
+    deleted = await server.call_tool("memory_delete_lesson", {"id": lesson_id})
+    assert deleted.structured_content["deleted"] is True
+
+
+async def test_tool_validation_error_is_visible(built):
+    server, _service = built
+
+    with pytest.raises(Exception) as caught:
+        await server.call_tool("memory_add_lesson", {"title": " ", "lesson": "вывод"})
+    # Причина не теряется: клиент видит, какое поле не так.
+    assert "title" in str(caught.value.__cause__)
+
+
+async def test_health_route(built):
+    server, _service = built
+    app = server.streamable_http_app()
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://memory") as client:
+        response = await client.get("/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "onesmcp-memory"
+    assert body["lessons"] == 0

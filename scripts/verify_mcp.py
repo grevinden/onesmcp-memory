@@ -1,0 +1,118 @@
+"""Живая проверка MCP-транспорта: инструменты по HTTP, а не в процессе.
+
+Нужна запущенная служба памяти и живая служба расчёта за ней. Скрипт
+подключается как настоящий MCP-клиент, перечисляет инструменты и вызывает их.
+
+Запуск::
+
+    uv run python scripts/verify_mcp.py --url http://127.0.0.1:49510/mcp
+
+Код возврата 1 — проверка не прошла.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+
+import httpx
+from mcp.client import Client
+
+from onesmcp_memory import __version__
+
+EXPECTED_TOOLS = {
+    "memory_add_lesson",
+    "memory_search",
+    "memory_get_lesson",
+    "memory_update_lesson",
+    "memory_delete_lesson",
+    "memory_list_lessons",
+    "memory_stats",
+}
+
+
+async def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default="http://127.0.0.1:49510/mcp")
+    parser.add_argument("--health", default="http://127.0.0.1:49510/health")
+    args = parser.parse_args()
+
+    failures: list[str] = []
+
+    def check(condition: bool, message: str) -> None:
+        print(("ok   " if condition else "FAIL ") + message)
+        if not condition:
+            failures.append(message)
+
+    async with httpx.AsyncClient() as http:
+        health_response = await http.get(args.health, timeout=10)
+    health_response.raise_for_status()
+    health = health_response.json()
+    check(health.get("status") == "ok", f"/health: {health.get('status')}")
+    check(
+        health.get("version") == __version__,
+        f"версия службы: {health.get('version')}",
+    )
+
+    async with Client(args.url, read_timeout_seconds=600) as client:
+        listed = await client.list_tools()
+        names = {tool.name for tool in listed.tools}
+        check(names == EXPECTED_TOOLS, f"инструменты: {sorted(names)}")
+        check(
+            "секрет" in (client.instructions or "").lower(),
+            "инструкция предупреждает не сохранять секреты",
+        )
+
+        added = await client.call_tool(
+            "memory_add_lesson",
+            {
+                "title": "Живая проверка MCP",
+                "lesson": "Инструменты памяти вызываются по HTTP, а не в процессе.",
+                "situation": "Проверяем транспорт.",
+                "action": "Подключились как MCP-клиент.",
+                "outcome": "Инструмент ответил.",
+                "tags": ["проверка"],
+                "source": "verify_mcp",
+            },
+        )
+        payload = added.structured_content
+        check(payload["duplicate"] is False, f"урок добавлен, id {payload['id']}")
+        lesson_id = payload["id"]
+
+        found = await client.call_tool(
+            "memory_search", {"query": "вызов инструментов по HTTP", "limit": 3}
+        )
+        result = found.structured_content
+        check(
+            result["mode"].endswith("+rerank"),
+            f"поиск: режим {result['mode']}, деградации {result['degraded']}",
+        )
+        check(
+            bool(result["results"]) and result["results"][0]["id"] == lesson_id,
+            "поиск нашёл добавленный урок",
+        )
+
+        updated = await client.call_tool(
+            "memory_update_lesson",
+            {"id": lesson_id, "outcome": "Инструмент обновления ответил."},
+        )
+        check(updated.structured_content["updated"] is True, "урок обновлён")
+
+        removed = await client.call_tool("memory_delete_lesson", {"id": lesson_id})
+        check(removed.structured_content["deleted"] is True, "урок удалён")
+
+        stats = await client.call_tool("memory_stats", {})
+        check(
+            stats.structured_content["lessons"] == health.get("lessons", 0),
+            f"статистика: уроков {stats.structured_content['lessons']}",
+        )
+
+    if failures:
+        print(f"\nне прошло проверок: {len(failures)}")
+        return 1
+    print("\nвсе проверки прошли")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
