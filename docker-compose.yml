@@ -1,0 +1,32 @@
+# Пример развёртывания службы памяти.
+#
+#   cp .env.example .env   # при необходимости
+#   docker compose up -d
+#
+# Образ собирается CI и публикуется в GHCR. Локальная сборка:
+# раскомментируйте `build: .` и закомментируйте `image:`.
+services:
+  memory:
+    image: ghcr.io/grevinden/onesmcp-memory:0.2.0
+    # build: .
+    container_name: onesmcp-memory
+    restart: unless-stopped
+    ports:
+      # Только локально: агент на этой же машине. Если агент удалённый —
+      # замените на "49510:49510" и закройте порт файрволом или прокси.
+      - "127.0.0.1:49510:49510"
+    environment:
+      # Адрес службы расчёта. Варианты:
+      #   http://onesmcp-embeddings:60174  — она в этой же docker-сети;
+      #   http://host.docker.internal:60174 — она на хосте;
+      #   http://192.168.1.99:60174         — она на другой машине.
+      ONESMCP_MEMORY_EMBEDDINGS_URL: http://onesmcp-embeddings:60174
+      ONESMCP_MEMORY_COLBERT_MAX_TOKENS: "256"
+    volumes:
+      # Именованный том наследует владельца /data (uid 10001) из образа.
+      # База на NFS/SMB не поддерживается: SQLite требует локальный диск.
+      - memory-data:/data
+    # networks: [onesmcp]  # сеть, в которой живёт вычислитель
+
+volumes:
+  memory-data:

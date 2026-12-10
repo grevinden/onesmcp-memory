@@ -31,6 +31,50 @@ uv run onesmcp-memory
 Служба слушает `http://127.0.0.1:49510/mcp` (streamable HTTP) и отдаёт
 `GET /health`.
 
+## Запуск в Docker
+
+Образ публикуется в GHCR: `ghcr.io/grevinden/onesmcp-memory`. Внутри — Python
+3.12 и SQLite, без моделей и CUDA; векторы по-прежнему считает
+`onesmcp-embeddings`.
+
+```bash
+docker run -d --name onesmcp-memory \
+  -p 127.0.0.1:49510:49510 \
+  -v memory-data:/data \
+  -e ONESMCP_MEMORY_EMBEDDINGS_URL=http://onesmcp-embeddings:60174 \
+  ghcr.io/grevinden/onesmcp-memory:0.2.0
+```
+
+Или через `docker-compose.yml` из репозитория:
+
+```bash
+docker compose up -d
+```
+
+Что важно:
+
+- база лежит в томе `/data` (`/data/memory.db`), том должен быть локальным
+  диском: SQLite на NFS/SMB не поддерживается;
+- контейнер работает под uid `10001`, поэтому именованный том получает права
+  из образа, а для bind-mount каталог нужно отдать этому пользователю:
+  `mkdir -p /srv/memory && chown 10001:10001 /srv/memory`;
+- адрес вычислителя задаётся `ONESMCP_MEMORY_EMBEDDINGS_URL`: имя контейнера в
+  общей docker-сети, `http://host.docker.internal:60174` для службы на хосте
+  или обычный IP;
+- порт публикуется на `127.0.0.1`, пока агент на той же машине. Для удалённого
+  агента откройте `49510:49510` и закройте его файрволом или обратным прокси;
+- `/health` — единственная проверка живости; недоступность вычислителя на неё
+  не влияет, об этом честно сообщает `degraded` в ответе поиска.
+
+Живая проверка образа (нужен Docker; вычислитель не требуется):
+
+```bash
+uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.2.0
+```
+
+Скрипт поднимает контейнер, ждёт `/health`, подключается MCP-клиентом, проверяет
+семь инструментов, непривилегированного пользователя и появление базы в томе.
+
 ## Подключение к агенту
 
 В `opencode.json` (или другом MCP-клиенте) — как удалённый сервер:
@@ -119,7 +163,7 @@ Get-Service onesmcp-memory
 
 | Переменная | По умолчанию | Смысл |
 | --- | --- | --- |
-| `DB_PATH` | `%APPDATA%\onesmcp-memory\memory.db` | файл SQLite |
+| `DB_PATH` | `%APPDATA%\onesmcp-memory\memory.db` (Linux: `~/.local/share/onesmcp-memory/memory.db`; в контейнере `/data/memory.db`) | файл SQLite |
 | `EMBEDDINGS_URL` | `http://127.0.0.1:60174` | служба расчёта |
 | `HOST` / `PORT` | `127.0.0.1` / `49510` | адрес MCP |
 | `COLBERT_MAX_TOKENS` | `256` | длина входа мультивектора при записи |
