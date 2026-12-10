@@ -17,6 +17,7 @@ dependencies = [
     "anyio>=4.4,<5",
     "starlette>=0.40",
     "pywin32>=306; sys_platform == 'win32'",
+    "nicegui>=4.1,<5",
 ]
 
 [project.scripts]
@@ -35,3 +36,10 @@ asyncio_default_fixture_loop_scope = "function"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]
+
+[tool.ruff.lint.per-file-ignores]
+# Вложенные `with` в NiceGUI — это вложенность элементов на экране
+# (карточка внутри ряда, строка внутри панели), а не лишний контекст.
+"onesmcp_memory/ui_pages.py" = ["SIM117"]
+"onesmcp_memory/ui_dialogs.py" = ["SIM117"]
+"onesmcp_memory/ui_theme.py" = ["SIM117"]

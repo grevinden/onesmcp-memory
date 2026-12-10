@@ -20,7 +20,7 @@ import numpy as np
 
 from .models import Lesson, LessonInput, VectorSet
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS lessons (
@@ -44,11 +44,33 @@ CREATE TABLE IF NOT EXISTS lessons (
 );
 CREATE INDEX IF NOT EXISTS idx_lessons_embed_hash ON lessons(embed_hash);
 CREATE INDEX IF NOT EXISTS idx_lessons_updated ON lessons(updated_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS lesson_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lesson_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    situation TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    lesson TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_revisions_lesson
+    ON lesson_revisions(lesson_id, archived_at DESC);
 """
 
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _like_pattern(value: str) -> str:
+    """Шаблон LIKE с экранированием: пользователь вводит текст, не спецсимволы."""
+    escaped = value.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 class Store:
@@ -129,6 +151,14 @@ class Store:
         # остаётся прежней, меняется только updated_at (values[8]).
         update_values = (*values[:7], *values[8:], lesson_id)
         with self._lock:
+            current = self._con.execute(
+                "SELECT * FROM lessons WHERE id = ?", (lesson_id,)
+            ).fetchone()
+            if current is None:
+                return False
+            # Прошлая версия уходит в историю: у правки остаётся дата, а не
+            # только номер. История читается из lesson_revisions.
+            self._archive(current, now)
             cursor = self._con.execute(
                 """
                 UPDATE lessons SET
@@ -146,11 +176,37 @@ class Store:
             self._version += 1
             return True
 
+    def _archive(self, row: sqlite3.Row, archived_at: str) -> None:
+        self._con.execute(
+            """
+            INSERT INTO lesson_revisions (
+                lesson_id, title, situation, action, outcome, lesson, tags,
+                source, created_at, updated_at, archived_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(row["id"]),
+                row["title"],
+                row["situation"],
+                row["action"],
+                row["outcome"],
+                row["lesson"],
+                row["tags"],
+                row["source"],
+                row["created_at"],
+                row["updated_at"],
+                archived_at,
+            ),
+        )
+
     def delete(self, lesson_id: int) -> bool:
         with self._lock:
             cursor = self._con.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
             if cursor.rowcount == 0:
                 return False
+            self._con.execute(
+                "DELETE FROM lesson_revisions WHERE lesson_id = ?", (lesson_id,)
+            )
             self._con.commit()
             self._version += 1
             return True
@@ -232,44 +288,129 @@ class Store:
             ).fetchone()
         return self._lesson(row) if row else None
 
+    def _filter(
+        self, tags: Iterable[str] | None, query: str | None
+    ) -> tuple[str, list[object]]:
+        conditions: list[str] = []
+        params: list[object] = []
+        for tag in tags or ():
+            conditions.append(
+                "EXISTS (SELECT 1 FROM json_each(lessons.tags) "
+                "WHERE casefold(json_each.value) = casefold(?))"
+            )
+            params.append(tag)
+        if query:
+            pattern = _like_pattern(query)
+            fields = ("title", "lesson", "situation", "action", "outcome", "source", "tags")
+            conditions.append(
+                "("
+                + " OR ".join(
+                    f"casefold(lessons.{field}) LIKE ? ESCAPE '\\'" for field in fields
+                )
+                + ")"
+            )
+            params.extend([pattern] * len(fields))
+        if not conditions:
+            return "", []
+        return " WHERE " + " AND ".join(conditions), params
+
     def list(
         self,
         *,
         limit: int = 20,
         offset: int = 0,
         tags: Iterable[str] | None = None,
+        query: str | None = None,
     ) -> list[Lesson]:
-        query = "SELECT * FROM lessons"
-        params: list[object] = []
-        conditions = []
-        for tag in tags or ():
-            conditions.append(
-                "EXISTS (SELECT 1 FROM json_each(lessons.tags) "
-                "WHERE casefold(json_each.value) = casefold(?))"
-            )
-            params.append(tag)
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
-        query += " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        where, params = self._filter(tags, query)
+        sql = "SELECT * FROM lessons" + where
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         with self._lock:
-            rows = self._con.execute(query, params).fetchall()
+            rows = self._con.execute(sql, params).fetchall()
         return [self._lesson(row) for row in rows]
 
-    def count(self, tags: Iterable[str] | None = None) -> int:
-        query = "SELECT COUNT(*) FROM lessons"
-        params: list[object] = []
-        conditions = []
-        for tag in tags or ():
-            conditions.append(
-                "EXISTS (SELECT 1 FROM json_each(lessons.tags) "
-                "WHERE casefold(json_each.value) = casefold(?))"
-            )
-            params.append(tag)
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
+    def all_lessons(self) -> list[Lesson]:
         with self._lock:
-            return int(self._con.execute(query, params).fetchone()[0])
+            rows = self._con.execute(
+                "SELECT * FROM lessons ORDER BY created_at, id"
+            ).fetchall()
+        return [self._lesson(row) for row in rows]
+
+    def count(
+        self,
+        tags: Iterable[str] | None = None,
+        query: str | None = None,
+    ) -> int:
+        where, params = self._filter(tags, query)
+        with self._lock:
+            return int(
+                self._con.execute("SELECT COUNT(*) FROM lessons" + where, params).fetchone()[0]
+            )
+
+    def revisions(self, lesson_id: int) -> list[dict[str, object]]:
+        """Прошлые версии урока: свежая правка сверху, с датой замены."""
+        with self._lock:
+            rows = self._con.execute(
+                "SELECT * FROM lesson_revisions WHERE lesson_id = ? "
+                "ORDER BY archived_at DESC, id DESC",
+                (lesson_id,),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "lesson_id": int(row["lesson_id"]),
+                "title": row["title"],
+                "situation": row["situation"],
+                "action": row["action"],
+                "outcome": row["outcome"],
+                "lesson": row["lesson"],
+                "tags": list(json.loads(row["tags"])),
+                "source": row["source"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "archived_at": row["archived_at"],
+            }
+            for row in rows
+        ]
+
+    def revision_count(self) -> int:
+        with self._lock:
+            return int(
+                self._con.execute("SELECT COUNT(*) FROM lesson_revisions").fetchone()[0]
+            )
+
+    def tag_counts(self) -> list[dict[str, object]]:
+        """Метки с количеством уроков; регистр сравнивается через casefold."""
+        with self._lock:
+            rows = self._con.execute("SELECT tags FROM lessons").fetchall()
+        counts: dict[str, list[object]] = {}
+        for row in rows:
+            for tag in json.loads(row["tags"]):
+                key = tag.casefold()
+                if key not in counts:
+                    counts[key] = [tag, 0]
+                counts[key][1] = int(counts[key][1]) + 1
+        result = [
+            {"name": str(name), "count": int(count)}
+            for name, count in counts.values()
+        ]
+        result.sort(key=lambda item: (-item["count"], str(item["name"]).casefold()))
+        return result
+
+    def oldest_newest(self) -> tuple[str | None, str | None]:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT MIN(created_at), MAX(created_at) FROM lessons"
+            ).fetchone()
+        return (row[0], row[1])
+
+    def avg_colbert_tokens(self) -> float:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT AVG(colbert_tokens) FROM lessons WHERE colbert_tokens > 0"
+            ).fetchone()
+        return round(float(row[0]), 1) if row[0] is not None else 0.0
 
     def representation_counts(self) -> dict[str, int]:
         with self._lock:

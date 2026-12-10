@@ -80,6 +80,15 @@ class FakeClient:
         ]
         return scores, None
 
+    async def stats(self):
+        return {
+            "version": "test",
+            "device": "cpu",
+            "model": "fake",
+            "capabilities": ["dense", "sparse", "colbert"],
+            "rerank": {"available": self.rerank_available},
+        }
+
     async def close(self) -> None:
         return None
 

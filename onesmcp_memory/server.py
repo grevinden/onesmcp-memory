@@ -17,10 +17,18 @@ from .config import Settings
 from .service import MemoryService
 
 INSTRUCTIONS = (
-    "Память уроков агента. Сохраняй сюда выводы, которые дорого получать "
-    "повторно: что было, что сделал, что получилось и какое правило из этого "
-    "следует. Перед похожей задачей ищи memory_search — возможно, урок уже есть. "
-    "Не сохраняй секреты, пароли и токены."
+    "Память уроков агента — общая база знаний между сессиями. "
+    "Перед похожей задачей ищи memory_search: возможно, урок уже есть. "
+    "После нетривиальной работы сохраняй урок сам, без напоминания пользователя: "
+    "что было, что сделал, что получилось и какое правило следует на будущее "
+    "(memory_add_lesson). Пиши коротко и проверяемо; секреты, пароли и токены "
+    "не сохраняй. Если урок оказался неверным, неполным или неточным — исправь "
+    "его через memory_update_lesson; прежняя версия остаётся в истории, у правки "
+    "есть дата (created_at — создание, updated_at — последнее изменение), "
+    "историю смотри через memory_history. Если инструмент памяти вернул ошибку "
+    "или в ответе поиска есть degraded — обязательно скажи об этом пользователю: "
+    "что именно не сработало и что это значит. Не выдавай неполный результат "
+    "за полный и не скрывай причину."
 )
 
 
@@ -48,7 +56,8 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
             "Сохранить урок в память. Обязательны title и lesson (вывод). "
             "situation — что было, action — что сделал, outcome — что получилось. "
             "tags — короткие метки для фильтра. Если такой урок уже есть, "
-            "вернётся duplicate=true и существующий id. Секреты не сохранять."
+            "вернётся duplicate=true и существующий id. Сохраняй уроки сам, "
+            "когда задача дала проверяемый вывод на будущее. Секреты не сохранять."
         ),
     )
     async def memory_add_lesson(
@@ -88,17 +97,32 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
 
     @server.tool(
         name="memory_get_lesson",
-        description="Показать урок целиком по id.",
+        description=(
+            "Показать урок целиком по id. include_history=true добавит прошлые "
+            "версии с датами."
+        ),
     )
-    async def memory_get_lesson(id: int) -> dict[str, Any]:
-        return service.get_lesson(id)
+    async def memory_get_lesson(id: int, include_history: bool = False) -> dict[str, Any]:
+        return service.get_lesson(id, include_history=include_history)
+
+    @server.tool(
+        name="memory_history",
+        description=(
+            "История правок урока: прошлые версии полей и дата, когда версия "
+            "была заменена (archived_at). Номеров версий нет — есть даты."
+        ),
+    )
+    async def memory_history(id: int) -> dict[str, Any]:
+        return service.revisions(id)
 
     @server.tool(
         name="memory_update_lesson",
         description=(
             "Исправить урок по id: переданные поля заменяются, остальные "
-            "остаются как были. Векторы пересчитываются. Пустая строка очищает "
-            "поле; чтобы не менять — не передавай его."
+            "остаются как были. Векторы пересчитываются. Прежняя версия "
+            "сохраняется в истории с датой. Пустая строка очищает поле; "
+            "чтобы не менять — не передавай его. Если значения совпадают, "
+            "вернётся unchanged=true и версия не создаётся."
         ),
     )
     async def memory_update_lesson(
@@ -133,15 +157,18 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         name="memory_list_lessons",
         description=(
             "Последние уроки без поиска: свежие сверху. tags — фильтр по меткам, "
-            "offset — пропустить первые N."
+            "query — подстрока в тексте, offset — пропустить первые N."
         ),
     )
     async def memory_list_lessons(
         limit: int = 20,
         offset: int = 0,
         tags: list[str] | None = None,
+        query: str | None = None,
     ) -> dict[str, Any]:
-        return service.list_lessons(limit=limit, offset=offset, tags=tags)
+        return service.list_lessons(
+            limit=limit, offset=offset, tags=tags, query=query
+        )
 
     @server.tool(
         name="memory_stats",

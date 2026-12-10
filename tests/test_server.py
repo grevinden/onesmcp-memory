@@ -29,9 +29,46 @@ async def test_tools_are_registered(built):
         "memory_delete_lesson",
         "memory_list_lessons",
         "memory_stats",
+        "memory_history",
     }
     assert "секрет" in tools["memory_add_lesson"].description.lower()
     assert server.instructions == INSTRUCTIONS
+
+
+def test_instructions_teach_self_learning_and_errors():
+    text = INSTRUCTIONS.casefold()
+    # Агент сохраняет уроки сам, исправляет их и сообщает об ошибках.
+    assert "сам" in text
+    assert "memory_add_lesson" in text
+    assert "memory_update_lesson" in text
+    assert "degraded" in text
+    assert "скажи" in text or "сообщай" in text
+    assert "истори" in text
+
+
+async def test_history_tool_reports_dated_versions(built):
+    server, _service = built
+
+    added = await server.call_tool(
+        "memory_add_lesson",
+        {"title": "Первый", "lesson": "Вывод"},
+    )
+    lesson_id = added.structured_content["id"]
+    await server.call_tool(
+        "memory_update_lesson", {"id": lesson_id, "title": "Второй"}
+    )
+
+    history = await server.call_tool("memory_history", {"id": lesson_id})
+    payload = history.structured_content
+    assert payload["total"] == 1
+    assert payload["revisions"][0]["title"] == "Первый"
+    assert payload["revisions"][0]["archived_at"]
+
+    fetched = await server.call_tool(
+        "memory_get_lesson", {"id": lesson_id, "include_history": True}
+    )
+    assert fetched.structured_content["title"] == "Второй"
+    assert fetched.structured_content["revisions"][0]["title"] == "Первый"
 
 
 async def test_add_search_get_delete_through_tools(built):

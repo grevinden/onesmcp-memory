@@ -1,10 +1,11 @@
-"""Запуск службы: один MCP-сервер на streamable HTTP."""
+"""Запуск службы: один процесс и один порт — MCP и панель NiceGUI."""
 from __future__ import annotations
 
 import anyio
 
 from .config import Settings, print_settings
 from .server import build_server
+from .webapp import install, run
 
 
 def main() -> None:
@@ -12,13 +13,9 @@ def main() -> None:
     settings.validate()
     print_settings(settings)
     server, service = build_server(settings)
+    install(server, service, settings)
     try:
-        server.run(
-            "streamable-http",
-            host=settings.host,
-            port=settings.port,
-            streamable_http_path="/mcp",
-        )
+        run(settings)
     finally:
         anyio.run(service.close)
 

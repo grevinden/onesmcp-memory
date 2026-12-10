@@ -28,6 +28,7 @@ REQUIRED_TOOLS = {
     "memory_delete_lesson",
     "memory_list_lessons",
     "memory_stats",
+    "memory_history",
 }
 
 
@@ -54,6 +55,56 @@ def wait_health(url: str, timeout: float = 90.0) -> dict:
             last_error = repr(exc)
             time.sleep(0.5)
     raise SystemExit(f"контейнер не ответил на {url}: {last_error}")
+
+
+def ui_checks(base: str) -> None:
+    """Панель и памятка: страницы открываются, инструкции доходят до клиента."""
+    for path, marker in (
+        ("/", "Память агента"),
+        ("/search", "Поиск"),
+        ("/lessons", "Уроки"),
+        ("/tags", "Метки"),
+        ("/status", "Состояние"),
+    ):
+        with urllib.request.urlopen(base + path, timeout=30) as response:
+            body = response.read().decode("utf-8")
+        if response.status != 200 or marker not in body:
+            raise SystemExit(f"{path}: страница не открылась или нет {marker!r}")
+    print("ok   панель: пять страниц")
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "verify-container", "version": "1"},
+        },
+    }
+    request = urllib.request.Request(
+        f"{base}/mcp",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        body = response.read().decode("utf-8")
+    result = None
+    if body.lstrip().startswith("{"):
+        result = json.loads(body)["result"]
+    else:
+        for line in body.splitlines():
+            if line.startswith("data: "):
+                result = json.loads(line[6:])["result"]
+                break
+    instructions = str((result or {}).get("instructions") or "")
+    if "скажи об этом пользователю" not in instructions.casefold():
+        raise SystemExit("памятка агента не доехала до клиента")
+    print("ok   памятка агента: инструкции в initialize")
 
 
 async def mcp_checks(url: str) -> dict:
@@ -101,6 +152,8 @@ def main() -> None:
             raise SystemExit(f"/health вернул {health}")
         print(f"ok   /health: {health.get('service')} {health.get('version')}")
 
+        ui_checks(base)
+
         uid = docker("exec", name, "id", "-u").stdout.strip()
         if uid == "0":
             raise SystemExit("контейнер работает под root")
@@ -109,7 +162,7 @@ def main() -> None:
         stats = asyncio.run(mcp_checks(f"{base}/mcp"))
         if stats.get("db_path") != "/data/memory.db":
             raise SystemExit(f"неожиданный путь базы: {stats.get('db_path')}")
-        print(f"ok   MCP: 7 инструментов, уроков {stats.get('lessons')}")
+        print(f"ok   MCP: 8 инструментов, уроков {stats.get('lessons')}")
 
         db_file = data_dir / "memory.db"
         if not db_file.is_file():

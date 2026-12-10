@@ -28,6 +28,7 @@ EXPECTED_TOOLS = {
     "memory_delete_lesson",
     "memory_list_lessons",
     "memory_stats",
+    "memory_history",
 }
 
 
