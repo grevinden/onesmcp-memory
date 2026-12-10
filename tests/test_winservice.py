@@ -119,3 +119,73 @@ def test_ensure_python_service_copies_executable(
 def test_service_class_is_declared():
     assert winservice.MemoryService._svc_name_ == "onesmcp-memory"
     assert "MCP" in winservice.MemoryService._svc_description_
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="служба только для Windows")
+def test_service_installed_false_when_query_fails(monkeypatch: pytest.MonkeyPatch):
+    def missing(*_args, **_kwargs):
+        raise winservice.win32api.error(1060, "OpenService", "нет такой службы")
+
+    monkeypatch.setattr(winservice.win32serviceutil, "QueryServiceStatus", missing)
+
+    assert winservice.service_installed() is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="служба только для Windows")
+def test_install_over_existing_service_updates_config(
+    paths: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(winservice, "ensure_python_service", lambda: None)
+    monkeypatch.setattr(winservice, "configure_service_environment", lambda: None)
+    monkeypatch.setattr(winservice, "service_installed", lambda: True)
+    monkeypatch.setattr(winservice, "restart_service", lambda: "перезапущена")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("InstallService не должен вызываться для установленной службы")
+
+    monkeypatch.setattr(winservice.win32serviceutil, "InstallService", forbidden)
+
+    winservice.main(["install", "--embeddings-url", "http://127.0.0.1:60174/"])
+
+    config = winservice.load_config()
+    assert config["embeddings_url"] == "http://127.0.0.1:60174"
+    out = capsys.readouterr().out
+    assert "уже установлена" in out
+    assert "перезапущена" in out
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="служба только для Windows")
+def test_remove_missing_service_is_not_an_error(
+    paths: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(winservice, "service_installed", lambda: False)
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("RemoveService не должен вызываться без службы")
+
+    monkeypatch.setattr(winservice.win32serviceutil, "RemoveService", forbidden)
+
+    winservice.main(["remove"])
+
+    assert "не установлена" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="служба только для Windows")
+def test_restart_service_starts_stopped(monkeypatch: pytest.MonkeyPatch):
+    calls: list[str] = []
+    monkeypatch.setattr(
+        winservice.win32serviceutil,
+        "QueryServiceStatus",
+        lambda _name: (0, winservice.win32service.SERVICE_STOPPED),
+    )
+    monkeypatch.setattr(
+        winservice.win32serviceutil, "StartService", lambda name: calls.append(f"start:{name}")
+    )
+    monkeypatch.setattr(
+        winservice.win32serviceutil,
+        "RestartService",
+        lambda name: calls.append(f"restart:{name}"),
+    )
+
+    assert winservice.restart_service() == "запущена"
+    assert calls == ["start:onesmcp-memory"]

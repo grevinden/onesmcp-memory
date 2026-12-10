@@ -79,7 +79,11 @@ def build_command(_config: dict[str, Any] | None = None) -> list[str]:
 
 
 def child_environment(config: dict[str, Any]) -> dict[str, str]:
-    """Окружение ребёнка: только настройки памяти, без чужих секретов."""
+    """Окружение ребёнка: окружение службы плюс настройки памяти.
+
+    Копия окружения нужна ради PATH и системных переменных; настройки памяти
+    перекрывают одноимённые переменные, если они случайно были в окружении.
+    """
     env = os.environ.copy()
     env.update(
         {
@@ -238,6 +242,27 @@ def ensure_python_service() -> Path:
     return target
 
 
+def service_installed() -> bool:
+    """Установлена ли служба: ``OpenService`` даёт 1060, если её нет."""
+    if sys.platform != "win32":  # pragma: no cover
+        return False
+    try:
+        win32serviceutil.QueryServiceStatus(SERVICE_NAME)
+    except (win32api.error, OSError):
+        return False
+    return True
+
+
+def restart_service() -> str:
+    """Перезапустить службу; ``RestartService`` не умеет стартовать стоящую."""
+    state = win32serviceutil.QueryServiceStatus(SERVICE_NAME)[1]
+    if state == win32service.SERVICE_STOPPED:
+        win32serviceutil.StartService(SERVICE_NAME)
+        return "запущена"
+    win32serviceutil.RestartService(SERVICE_NAME)
+    return "перезапущена"
+
+
 def _install_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m onesmcp_memory.winservice",
@@ -273,6 +298,14 @@ def main(argv: list[str] | None = None) -> None:
         # GetServiceClassString пишет в реестр путь к файлу вместо имени модуля.
         module_name = __package__ or "onesmcp_memory"
         class_string = f"{module_name}.winservice.{MemoryService.__name__}"
+        if service_installed():
+            # Повторный CreateService даёт 1073, а конфиг к этому моменту уже
+            # записан. Поэтому уже установленную службу только перенастраиваем.
+            configure_service_environment()
+            action = restart_service()
+            print(f"служба {SERVICE_NAME} уже установлена; конфиг обновлён: {CONFIG_PATH}")
+            print(f"служба {action}; журнал: {LOG_PATH}")
+            return
         win32serviceutil.InstallService(
             class_string,
             SERVICE_NAME,
@@ -284,6 +317,9 @@ def main(argv: list[str] | None = None) -> None:
         print(f"служба {SERVICE_NAME} установлена; конфиг: {CONFIG_PATH}")
         print(f"журнал: {LOG_PATH}")
     elif args.command == "remove":
+        if not service_installed():
+            print(f"служба {SERVICE_NAME} не установлена")
+            return
         win32serviceutil.RemoveService(SERVICE_NAME)
         print(f"служба {SERVICE_NAME} удалена")
     elif args.command == "start":
@@ -291,7 +327,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "stop":
         win32serviceutil.StopService(SERVICE_NAME)
     elif args.command == "restart":
-        win32serviceutil.RestartService(SERVICE_NAME)
+        print(f"служба {restart_service()}")
     elif args.command == "status":
         state = win32serviceutil.QueryServiceStatus(SERVICE_NAME)[1]
         names = {
