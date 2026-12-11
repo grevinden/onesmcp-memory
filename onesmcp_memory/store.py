@@ -465,6 +465,7 @@ class Store:
     def _revision(row: sqlite3.Row) -> dict[str, object]:
         return {
             "id": int(row["id"]),
+            "revision": int(row["id"]),
             "lesson_id": int(row["lesson_id"]),
             "title": row["title"],
             "situation": row["situation"],

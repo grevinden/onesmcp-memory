@@ -27,6 +27,7 @@ EXPECTED_TOOLS = {
     "memory_update_lesson",
     "memory_delete_lesson",
     "memory_list_lessons",
+    "memory_tags",
     "memory_stats",
     "memory_history",
 }
@@ -133,6 +134,24 @@ async def main() -> int:
             {"id": lesson_id, "outcome": "Инструмент обновления ответил."},
         )
         check(updated.structured_content["updated"] is True, "урок обновлён")
+
+        tags = await client.call_tool("memory_tags", {})
+        tag_names = {
+            str(item["name"]).casefold()
+            for item in tags.structured_content["tags"]
+        }
+        check("проверка" in tag_names, "справочник меток видит новую метку")
+
+        listed = await client.call_tool(
+            "memory_list_lessons", {"limit": 5, "compact": True}
+        )
+        rows = listed.structured_content["lessons"]
+        check(
+            bool(rows)
+            and "lesson" not in rows[0]
+            and set(rows[0]) == {"id", "title", "tags", "created_at", "updated_at"},
+            "compact-список отдаёт индекс без тел",
+        )
 
         removed = await client.call_tool("memory_delete_lesson", {"id": lesson_id})
         check(removed.structured_content["deleted"] is True, "урок удалён")

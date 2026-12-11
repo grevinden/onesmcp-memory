@@ -30,6 +30,7 @@ REQUIRED_TOOLS = {
     "memory_update_lesson",
     "memory_delete_lesson",
     "memory_list_lessons",
+    "memory_tags",
     "memory_stats",
     "memory_history",
 }

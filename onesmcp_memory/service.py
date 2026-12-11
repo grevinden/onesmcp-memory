@@ -573,6 +573,7 @@ class MemoryService:
         offset: int = 0,
         tags: list[str] | None = None,
         query: str | None = None,
+        compact: bool = False,
     ) -> dict:
         limit = _limit(limit, default=20)
         if offset < 0:
@@ -582,8 +583,21 @@ class MemoryService:
         lessons = self.store.list(
             limit=limit, offset=offset, tags=normalization, query=text
         )
+        if compact:
+            rows: list[dict[str, object]] = [
+                {
+                    "id": lesson.id,
+                    "title": lesson.title,
+                    "tags": list(lesson.tags),
+                    "created_at": lesson.created_at,
+                    "updated_at": lesson.updated_at,
+                }
+                for lesson in lessons
+            ]
+        else:
+            rows = [lesson.as_dict() for lesson in lessons]
         return {
-            "lessons": [lesson.as_dict() for lesson in lessons],
+            "lessons": rows,
             "total": self.store.count(normalization, text),
             "all_lessons": self.store.count(),
             "limit": limit,
@@ -615,6 +629,9 @@ class MemoryService:
             "mode": mode,
             "degraded": [],
             "results": [],
+            "min_rerank": self.settings.min_rerank,
+            "below_threshold": 0,
+            "filtered": 0,
         }
         degraded: list[str] = payload["degraded"]
         if not vector.sparse_indices:
@@ -633,6 +650,19 @@ class MemoryService:
         if ranked is None:
             payload["total_lessons"] = self.store.count()
             payload["candidates"] = 0
+            # Фильтр по меткам — самый частый способ получить пустую выдачу
+            # без единого кандидата: модель должна понять причину сразу.
+            if normalization:
+                payload["hint"] = (
+                    "Ни у одного урока нет всех меток: "
+                    + ", ".join(normalization)
+                    + ". Список меток — memory_tags; или убери tags."
+                )
+            else:
+                payload["hint"] = (
+                    "Поиск не нашёл ни одного кандидата. Переформулируй запрос — "
+                    "другие слова, точный термин или фраза."
+                )
             return payload
         candidates, total = ranked
         payload["total_lessons"] = self.store.count()

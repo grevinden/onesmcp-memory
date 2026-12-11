@@ -34,7 +34,9 @@ INSTRUCTIONS = (
     "при необходимости несколько. Текста в выдаче нет. Фильтры min_scores и "
     "max_ranks отбирают версии по коэффициентам и местам. Поиск возвращает все "
     "уроки выше порога: листать выдачу не нужно. Если уроков нужно больше, чем "
-    "дал поиск, обойди тему через memory_list_lessons. "
+    "дал поиск, обойди тему через memory_list_lessons (compact=true — только "
+    "id, title, tags и даты, без тел). Точные метки смотри через memory_tags, "
+    "а не угадывай. "
     "После нетривиальной работы сохраняй урок сам, без напоминания пользователя: "
     "что было, что сделал, что получилось и какое правило следует на будущее "
     "(memory_add_lesson). Пиши коротко и проверяемо; секреты, пароли и токены "
@@ -113,8 +115,9 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
             "Найти уроки по смыслу. Поиск гибридный: dense, sparse, точные слова "
             "и ColBERT, верхушка переранжируется; версии ниже порога "
             "релевантности отбрасываются, кроме exact_match — версии, где все "
-            "слова запроса нашлись буквально: она видна и ниже порога. Запрос — "
-            "короткая поисковая фраза, а не "
+            "слова запроса нашлись буквально: она видна и ниже порога. Порог "
+            "min_rerank намеренно низкий, чтобы не терять слабые смысловые "
+            "попадания. Запрос — короткая поисковая фраза, а не "
             "вопрос: главные слова и точные имена/команды — в начало (чем ближе "
             "к началу, тем больше вес в векторном представлении); без вводных "
             "слов, одна тема на запрос. Пустые results и hint — подходящих уроков "
@@ -131,8 +134,11 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
             "границам мест ({\"rerank\": 3} — только первые три версии); отдаются "
             "лишь прошедшие оба фильтра. По умолчанию отдаёт все уроки выше порога "
             "(до rerank_limit); limit 1…50 ограничивает число уроков, версии "
-            "каждого отдаются все. tags сужают поиск до уроков со всеми указанными "
-            "метками; mode и degraded показывают, что реально работало. "
+            "каждого отдаются все, но за проход переранжируется не больше "
+            "rerank_limit уроков. Для узкой задачи ставь limit 3–5; шумную "
+            "выдачу отсекай min_scores. tags сужают поиск до уроков со всеми "
+            "указанными метками; список меток — memory_tags. mode и degraded "
+            "показывают, что реально работало. "
             "total_lessons — сколько уроков в базе, candidates — сколько прошло "
             "отбор до реранка, min_rerank — порог, below_threshold — сколько "
             "версий отсеял порог, filtered — сколько отсеяли min_scores/max_ranks, "
@@ -242,7 +248,9 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
             "Последние уроки без поиска: свежие сверху. limit 1…50 (по умолчанию "
             "20), offset — пропустить первые N: так листай страницами, чтобы "
             "обойти тему целиком. tags — фильтр по меткам, query — подстрока "
-            "в тексте."
+            "в тексте. compact=true — без тел уроков: только id, title, tags и "
+            "даты. Для обзора и составления индекса бери compact=true — ответ "
+            "в разы меньше."
         ),
     )
     async def memory_list_lessons(
@@ -250,13 +258,30 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         offset: int = 0,
         tags: list[str] | None = None,
         query: str | None = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         try:
             return service.list_lessons(
-                limit=limit, offset=offset, tags=tags, query=query
+                limit=limit,
+                offset=offset,
+                tags=tags,
+                query=query,
+                compact=compact,
             )
         except (TypeError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        name="memory_tags",
+        description=(
+            "Справочник меток: каждая метка и число уроков с ней, по убыванию "
+            "частоты. Точные имена для tags в memory_search и "
+            "memory_list_lessons — отсюда, а не из догадок: регистр не важен, "
+            "но опечатка не найдёт ничего."
+        ),
+    )
+    async def memory_tags() -> dict[str, Any]:
+        return service.tags()
 
     @server.tool(
         name="memory_stats",

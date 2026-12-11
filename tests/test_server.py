@@ -29,6 +29,7 @@ async def test_tools_are_registered(built):
         "memory_update_lesson",
         "memory_delete_lesson",
         "memory_list_lessons",
+        "memory_tags",
         "memory_stats",
         "memory_history",
     }
@@ -81,10 +82,36 @@ async def test_history_tool_reports_dated_versions(built):
     assert fetched.structured_content["revisions"][0]["title"] == "Первый"
 
     revision_id = payload["revisions"][0]["id"]
+    assert payload["revisions"][0]["revision"] == revision_id
     old = await server.call_tool(
         "memory_get_lesson", {"id": lesson_id, "revision": revision_id}
     )
     assert old.structured_content["title"] == "Первый"
+    # Прочитанная версия называет себя так же, как в выдаче поиска.
+    assert old.structured_content["revision"] == revision_id
+
+
+async def test_list_compact_and_tags_tools(built):
+    server, _service = built
+
+    await server.call_tool(
+        "memory_add_lesson",
+        {"title": "Первый", "lesson": "Вывод", "tags": ["1С", "склад"]},
+    )
+
+    listed = await server.call_tool(
+        "memory_list_lessons", {"limit": 5, "compact": True}
+    )
+    row = listed.structured_content["lessons"][0]
+    assert set(row) == {"id", "title", "tags", "created_at", "updated_at"}
+    assert "lesson" not in row
+
+    tags = await server.call_tool("memory_tags", {})
+    assert tags.structured_content["total"] == 2
+    assert {item["name"] for item in tags.structured_content["tags"]} == {
+        "1С",
+        "склад",
+    }
 
 
 async def test_add_search_get_delete_through_tools(built):

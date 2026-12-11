@@ -51,7 +51,7 @@ docker run -d --name onesmcp-memory \
   -p 127.0.0.1:49510:49510 \
   -v memory-data:/data \
   -e ONESMCP_MEMORY_EMBEDDINGS_URL=http://onesmcp-embeddings:60174 \
-  ghcr.io/grevinden/onesmcp-memory:0.5.2
+  ghcr.io/grevinden/onesmcp-memory:0.5.3
 ```
 
 Или через `docker-compose.yml` из репозитория:
@@ -78,11 +78,11 @@ docker compose up -d
 Живая проверка образа (нужен Docker; вычислитель не требуется):
 
 ```bash
-uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.2
+uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.3
 ```
 
 Скрипт поднимает контейнер, ждёт `/health`, подключается MCP-клиентом, проверяет
-восемь инструментов и появление базы в томе.
+девять инструментов и появление базы в томе.
 
 ## Подключение к агенту
 
@@ -170,11 +170,12 @@ Get-Service onesmcp-memory
 | --- | --- |
 | `memory_add_lesson` | Сохранить урок; обязательны `title` и `lesson`, `links` — связанные ссылки. Дубликат — только полное совпадение всех полей; при совпадении `title` и `lesson` вернётся `similar_to` |
 | `memory_search` | Найти уроки по смыслу; `limit` 1…50 ограничивает число уроков, отдаются все версии каждого с оценками |
-| `memory_get_lesson` | Показать урок по id; `revision=<id>` — прошлая версия из выдачи, `include_history=true` добавит все версии |
+| `memory_get_lesson` | Показать урок по id; `revision=<id>` — прошлая версия из выдачи, `include_history=true` добавит все версии. Прошлая версия называет себя и `id`, и `revision` |
 | `memory_history` | История правок урока с датами замены |
 | `memory_update_lesson` | Исправить переданные поля и пересчитать векторы; `links` заменяет список |
 | `memory_delete_lesson` | Удалить урок |
-| `memory_list_lessons` | Последние уроки; `limit` 1…50, `offset` для страниц, `tags`, `query` |
+| `memory_list_lessons` | Последние уроки; `limit` 1…50, `offset` для страниц, `tags`, `query`; `compact=true` — только `id`, `title`, `tags` и даты, без тел |
+| `memory_tags` | Справочник меток: имена и число уроков с каждой, по убыванию частоты |
 | `memory_stats` | Сколько уроков, какие представления, размер базы |
 
 Запрос — короткая поисковая фраза, а не вопрос: главные слова и точные
@@ -298,7 +299,7 @@ uv run python scripts/verify_ui.py --url http://127.0.0.1:49510
 `verify_memory.py` проверяет смысловую часть против живой службы расчёта: уроки,
 перефразы, вклад dense/sparse/ColBERT, версии урока и фильтры. `verify_mcp.py`
 подключается к памяти как настоящий MCP-клиент. `verify_ui.py` открывает все
-страницы панели, проверяет памятку в ответе `initialize`, восемь инструментов и
+страницы панели, проверяет памятку в ответе `initialize`, девять инструментов и
 то, что найденный урок виден на странице поиска.
 
 ## Ограничения

@@ -142,6 +142,19 @@ async def test_search_empty_memory(service: MemoryService):
     assert result["candidates"] == 0
 
 
+async def test_search_empty_by_tags_names_the_reason(service: MemoryService):
+    await service.add_lesson(**LESSON)
+
+    result = await service.search("проведение", tags=["нет-такой"])
+
+    assert result["results"] == []
+    assert result["below_threshold"] == 0
+    assert result["filtered"] == 0
+    assert result["min_rerank"] == 0.02
+    assert "меток" in result["hint"]
+    assert "memory_tags" in result["hint"]
+
+
 async def test_list_lessons(service: MemoryService):
     await service.add_lesson(**LESSON)
     await service.add_lesson(title="Второй", lesson="Вывод")
@@ -154,6 +167,18 @@ async def test_list_lessons(service: MemoryService):
     assert tagged["total"] == 1
     assert tagged["all_lessons"] == 2
     assert len(tagged["lessons"]) == 1
+
+
+async def test_list_lessons_compact_has_no_bodies(service: MemoryService):
+    await service.add_lesson(**LESSON)
+
+    listed = service.list_lessons(limit=5, compact=True)
+    row = listed["lessons"][0]
+
+    assert set(row) == {"id", "title", "tags", "created_at", "updated_at"}
+    assert "lesson" not in row
+    assert row["title"] == LESSON["title"]
+    assert listed["total"] == 1
 
 
 async def test_validation(service: MemoryService):
