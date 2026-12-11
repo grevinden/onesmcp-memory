@@ -84,9 +84,10 @@ class FakeClient:
         return {
             "version": "test",
             "device": "cpu",
-            "model": "fake",
+            "model_name": "fake",
             "capabilities": ["dense", "sparse", "colbert"],
-            "rerank": {"available": self.rerank_available},
+            "reranker_loaded": self.rerank_available,
+            "reranker_failed": False,
         }
 
     async def close(self) -> None:

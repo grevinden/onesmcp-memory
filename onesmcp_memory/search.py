@@ -1,13 +1,16 @@
-"""Поиск по урокам: dense, sparse и ColBERT, затем переранжирование.
+"""Поиск по урокам: dense, sparse, точные слова и ColBERT, затем переранжирование.
 
 Три представления отвечают на разные вопросы. Dense ловит смысл и перефразы.
 Sparse — точные термины и редкие имена. ColBERT сравнивает токены запроса с
-токенами урока и потому не теряет детали, которые dense размывает. Складывать
-их оценки напрямую нельзя: шкалы разные. Поэтому порядок задаёт RRF — сумма
-обратных рангов, — а верхушку перепроверяет реранкер.
+токенами урока и потому не теряет детали, которые dense размывает. Четвёртый
+сигнал — буквальное совпадение слов запроса: редкие технические токены вроде
+``sqlpwd`` sparse может размыть на подсловах, а точное слово находит урок
+сразу. Складывать оценки напрямую нельзя: шкалы разные. Поэтому порядок задаёт
+RRF — сумма обратных рангов, — а верхушку перепроверяет реранкер.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,6 +18,74 @@ import numpy as np
 from .config import Settings
 from .models import VectorSet
 from .store import Store
+
+_STOPWORDS = frozenset(
+    {
+        "как",
+        "что",
+        "для",
+        "это",
+        "или",
+        "при",
+        "без",
+        "над",
+        "под",
+        "про",
+        "все",
+        "где",
+        "когда",
+        "если",
+        "чтобы",
+        "чем",
+        "так",
+        "его",
+        "она",
+        "они",
+        "оно",
+        "есть",
+        "был",
+        "была",
+        "были",
+        "будет",
+        "нужно",
+        "надо",
+        "можно",
+        "тоже",
+        "ещё",
+        "уже",
+        "and",
+        "the",
+        "for",
+        "with",
+        "from",
+        "this",
+        "that",
+        "are",
+        "was",
+        "were",
+        "what",
+        "how",
+        "you",
+        "your",
+        "not",
+        "can",
+        "use",
+        "when",
+        "where",
+    }
+)
+
+
+def query_tokens(text: str) -> list[str]:
+    """Слова запроса для точного совпадения: без стоп-слов и коротких обрывков."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for word in re.findall(r"\w+", text.casefold(), flags=re.UNICODE):
+        if len(word) < 3 or word in _STOPWORDS or word in seen:
+            continue
+        seen.add(word)
+        tokens.append(word)
+    return tokens
 
 
 def cosine_scores(dense: np.ndarray, query: np.ndarray) -> np.ndarray:
@@ -74,6 +145,42 @@ def maxsim(query: np.ndarray, document: np.ndarray) -> float:
     return float(similarity.max(axis=1).sum())
 
 
+def dense_score(document: list[float], query: list[float]) -> float:
+    """Косинус одного документа: для версий, которых нет в общем индексе."""
+    vector = np.asarray(document, dtype=np.float32)
+    norm = float(np.linalg.norm(vector))
+    if norm == 0.0:
+        return 0.0
+    matrix = (vector / norm).reshape(1, -1)
+    return float(cosine_scores(matrix, np.asarray(query, dtype=np.float32))[0])
+
+
+def sparse_score(
+    document_indices: list[int],
+    document_values: list[float],
+    query_indices: list[int],
+    query_values: list[float],
+) -> float:
+    """Скалярное произведение sparse одного документа с запросом."""
+    document = (
+        np.asarray(document_indices, dtype=np.int64),
+        np.asarray(document_values, dtype=np.float32),
+    )
+    return float(sparse_scores([document], query_indices, query_values)[0])
+
+
+def colbert_score(
+    query: list[list[float]] | None, document: list[list[float]] | None
+) -> float | None:
+    """Late interaction для одной пары; ``None``, если мультивектора нет."""
+    if not query or not document:
+        return None
+    return maxsim(
+        np.asarray(query, dtype=np.float32),
+        np.asarray(document, dtype=np.float32),
+    )
+
+
 @dataclass(frozen=True)
 class Candidate:
     lesson_id: int
@@ -85,6 +192,9 @@ class Candidate:
     rank_colbert: int | None
     rrf: float
     rerank: float | None = None
+    lexical: float = 0.0
+    rank_lexical: int | None = None
+    exact: bool = False
 
 
 class Searcher:
@@ -121,9 +231,12 @@ class Searcher:
         return np.flatnonzero(mask)
 
     def rank(
-        self, query: VectorSet, tags: tuple[str, ...] = ()
+        self,
+        query: VectorSet,
+        tags: tuple[str, ...] = (),
+        tokens: tuple[str, ...] = (),
     ) -> tuple[list[Candidate], int] | None:
-        """Отбор dense+sparse: кандидаты, их оценки и ранги."""
+        """Отбор dense+sparse+точные слова: кандидаты, их оценки и ранги."""
         self._ensure_index()
         positions = self._positions_for_tags(tags)
         if positions.size == 0:
@@ -134,9 +247,21 @@ class Searcher:
 
         dense = cosine_scores(sub_dense, np.asarray(query.dense, dtype=np.float32))
         sparse = sparse_scores(sub_sparse, query.sparse_indices, query.sparse_values)
+        lexical = np.zeros(sub_ids.shape[0], dtype=np.float32)
+        if tokens:
+            hits = self.store.lexical_hits(tokens)
+            if hits:
+                total = float(len(tokens))
+                for position, lesson_id in enumerate(sub_ids.tolist()):
+                    count = hits.get(lesson_id, 0)
+                    if count:
+                        lexical[position] = count / total
         dense_part, dense_ranks = rrf_contribution(dense, self.settings.rrf_k)
         sparse_part, sparse_ranks = rrf_contribution(sparse, self.settings.rrf_k)
-        combined = dense_part + sparse_part
+        lexical_part, lexical_ranks = rrf_contribution(
+            lexical, self.settings.rrf_k, valid=lexical > 0
+        )
+        combined = dense_part + sparse_part + lexical_part
 
         keep = min(self.settings.candidate_limit, sub_ids.shape[0])
         order = np.argsort(-combined, kind="stable")[:keep]
@@ -150,6 +275,11 @@ class Searcher:
                 rank_sparse=int(sparse_ranks[index]),
                 rank_colbert=None,
                 rrf=float(combined[index]),
+                lexical=float(lexical[index]),
+                rank_lexical=(
+                    int(lexical_ranks[index]) if lexical[index] > 0 else None
+                ),
+                exact=bool(tokens) and float(lexical[index]) >= 1.0,
             )
             for index in order.tolist()
         ]
@@ -185,6 +315,9 @@ class Searcher:
                 rank_sparse=candidate.rank_sparse,
                 rank_colbert=int(ranks[position]) if valid[position] else None,
                 rrf=candidate.rrf + float(part[position]),
+                lexical=candidate.lexical,
+                rank_lexical=candidate.rank_lexical,
+                exact=candidate.exact,
             )
             for position, candidate in enumerate(candidates)
         ]

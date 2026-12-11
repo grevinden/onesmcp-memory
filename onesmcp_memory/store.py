@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from collections.abc import Iterable
@@ -69,10 +70,39 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+_TEXT_FIELDS = ("title", "lesson", "situation", "action", "outcome", "tags", "links")
+
+
 def _like_pattern(value: str) -> str:
     """Шаблон LIKE с экранированием: пользователь вводит текст, не спецсимволы."""
     escaped = value.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
+
+
+def has_token(text: object, token: object) -> int:
+    """Токен как отдельное слово, а не подстрока: ``pwd`` не найдётся в ``sqlpwd``."""
+    if not isinstance(text, str) or not isinstance(token, str) or not token:
+        return 0
+    pattern = r"(?<!\w)" + re.escape(token) + r"(?!\w)"
+    return 1 if re.search(pattern, text) else 0
+
+
+def links_text(raw: object) -> str:
+    """Текст ссылок без служебных ключей JSON: те же слова, что у версии."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(items, list):
+        return ""
+    parts: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            parts.append(str(item.get("description", "")))
+            parts.append(str(item.get("url", "")))
+    return " ".join(part for part in parts if part)
 
 
 class Store:
@@ -98,6 +128,12 @@ class Store:
             lambda value: value.casefold() if isinstance(value, str) else value,
             deterministic=True,
         )
+        # Точное совпадение слов ищется в Python: LIKE не умеет границы слова
+        # для кириллицы, а подстрока даёт ложные попадания.
+        self._con.create_function("has_token", 2, has_token, deterministic=True)
+        # Ссылки в JSON содержат ключи "url"/"description": для поиска слов
+        # берём только значения, иначе живой урок и его версия ищутся по-разному.
+        self._con.create_function("links_text", 1, links_text, deterministic=True)
         self._con.execute("PRAGMA journal_mode=WAL")
         self._con.execute("PRAGMA synchronous=NORMAL")
         self._con.execute("PRAGMA busy_timeout=5000")
@@ -322,15 +358,15 @@ class Store:
             params.append(tag)
         if query:
             pattern = _like_pattern(query)
-            fields = ("title", "lesson", "situation", "action", "outcome", "tags", "links")
             conditions.append(
                 "("
                 + " OR ".join(
-                    f"casefold(lessons.{field}) LIKE ? ESCAPE '\\'" for field in fields
+                    f"casefold(lessons.{field}) LIKE ? ESCAPE '\\'"
+                    for field in _TEXT_FIELDS
                 )
                 + ")"
             )
-            params.extend([pattern] * len(fields))
+            params.extend([pattern] * len(_TEXT_FIELDS))
         if not conditions:
             return "", []
         return " WHERE " + " AND ".join(conditions), params
@@ -369,6 +405,28 @@ class Store:
                 self._con.execute("SELECT COUNT(*) FROM lessons" + where, params).fetchone()[0]
             )
 
+    def lexical_hits(self, tokens: Iterable[str]) -> dict[int, int]:
+        """Сколько токенов запроса встречается в уроке отдельными словами."""
+        unique = [token.casefold() for token in tokens if token]
+        if not unique:
+            return {}
+        text = " || ' ' || ".join(
+            "COALESCE(links_text(lessons.links), '')"
+            if field == "links"
+            else f"COALESCE(lessons.{field}, '')"
+            for field in _TEXT_FIELDS
+        )
+        counts: dict[int, int] = {}
+        with self._lock:
+            for token in unique:
+                rows = self._con.execute(
+                    f"SELECT id FROM lessons WHERE has_token(casefold({text}), ?)",
+                    (token,),
+                ).fetchall()
+                for row in rows:
+                    counts[row["id"]] = counts.get(row["id"], 0) + 1
+        return counts
+
     def revisions(self, lesson_id: int) -> list[dict[str, object]]:
         """Прошлые версии урока: свежая правка сверху, с датой замены."""
         with self._lock:
@@ -377,23 +435,33 @@ class Store:
                 "ORDER BY archived_at DESC, id DESC",
                 (lesson_id,),
             ).fetchall()
-        return [
-            {
-                "id": int(row["id"]),
-                "lesson_id": int(row["lesson_id"]),
-                "title": row["title"],
-                "situation": row["situation"],
-                "action": row["action"],
-                "outcome": row["outcome"],
-                "lesson": row["lesson"],
-                "tags": list(json.loads(row["tags"])),
-                "links": list(json.loads(row["links"] or "[]")),
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-                "archived_at": row["archived_at"],
-            }
-            for row in rows
-        ]
+        return [self._revision(row) for row in rows]
+
+    def revision(self, lesson_id: int, revision_id: int) -> dict[str, object] | None:
+        """Одна прошлая версия: id версии глобальный, но проверяем урок."""
+        with self._lock:
+            row = self._con.execute(
+                "SELECT * FROM lesson_revisions WHERE id = ? AND lesson_id = ?",
+                (revision_id, lesson_id),
+            ).fetchone()
+        return self._revision(row) if row else None
+
+    @staticmethod
+    def _revision(row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "id": int(row["id"]),
+            "lesson_id": int(row["lesson_id"]),
+            "title": row["title"],
+            "situation": row["situation"],
+            "action": row["action"],
+            "outcome": row["outcome"],
+            "lesson": row["lesson"],
+            "tags": list(json.loads(row["tags"])),
+            "links": list(json.loads(row["links"] or "[]")),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "archived_at": row["archived_at"],
+        }
 
     def revision_count(self) -> int:
         with self._lock:
@@ -534,5 +602,6 @@ class Store:
                 action=lesson.action,
                 outcome=lesson.outcome,
                 tags=lesson.tags,
+                links=lesson.links,
             )
         )

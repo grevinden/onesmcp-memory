@@ -93,19 +93,39 @@ async def main() -> int:
             result["mode"].endswith("+rerank"),
             f"поиск: режим {result['mode']}, деградации {result['degraded']}",
         )
-        check(
-            bool(result["results"]) and result["results"][0]["id"] == lesson_id,
-            "поиск нашёл добавленный урок",
+        group = next(
+            (
+                item
+                for item in result["results"]
+                if item["lesson_id"] == lesson_id
+            ),
+            None,
         )
+        check(group is not None, "поиск нашёл добавленный урок")
+        if group is not None:
+            versions = group["versions"]
+            check(set(group) == {"lesson_id", "versions"}, "корень — урок, версии вложены")
+            check(bool(versions), f"версий в выдаче: {len(versions)}")
+            check(
+                "lesson" not in versions[0] and "current" not in versions[0],
+                "текста и главной версии в выдаче нет",
+            )
+            check(
+                versions[0]["scores"].get("rerank") is not None
+                and versions[0]["ranks"].get("rerank") == 1,
+                "первая версия — по реранкеру",
+            )
+
+        fetched = await client.call_tool("memory_get_lesson", {"id": lesson_id})
         check(
-            result["results"][0].get("links")
+            fetched.structured_content.get("links")
             == [
                 {
                     "url": "https://modelcontextprotocol.io",
                     "description": "Документация MCP",
                 }
             ],
-            "ссылки вернулись в результате поиска",
+            "ссылки читаются через memory_get_lesson",
         )
 
         updated = await client.call_tool(

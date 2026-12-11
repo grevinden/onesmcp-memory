@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -19,6 +20,19 @@ from .service import MemoryService
 INSTRUCTIONS = (
     "Память уроков агента — общая база знаний между сессиями. "
     "Перед похожей задачей ищи memory_search: возможно, урок уже есть. "
+    "Запрос пиши коротко и по делу: главные слова и точные имена, команды и "
+    "фразы — в начало, потому что начало запроса сильнее влияет на вектор; "
+    "без вводных слов, одна тема на запрос. Пустой ответ или hint о пороге — "
+    "повод переформулировать: другие слова, точный термин или фраза. "
+    "memory_search отдаёт уроки: lesson_id, внутри — все версии урока по "
+    "убыванию реранкера. Ни одна версия не главная; у каждой — revision (null — "
+    "текст самого урока), title, tags, даты, коэффициенты scores (dense, "
+    "sparse, colbert, lexical, rrf, rerank) и места ranks. Текста нет — читай "
+    "версию через memory_get_lesson: без revision — текст урока, с "
+    "revision=<id> — прошлую версию. Фильтры min_scores и max_ranks отбирают "
+    "версии по коэффициентам и местам. Поиск возвращает все уроки выше порога: "
+    "листать выдачу не нужно. Если уроков нужно больше, чем дал поиск, обойди "
+    "тему через memory_list_lessons. "
     "После нетривиальной работы сохраняй урок сам, без напоминания пользователя: "
     "что было, что сделал, что получилось и какое правило следует на будущее "
     "(memory_add_lesson). Пиши коротко и проверяемо; секреты, пароли и токены "
@@ -73,51 +87,92 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         tags: list[str] | None = None,
         links: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        return await service.add_lesson(
-            title=title,
-            lesson=lesson,
-            situation=situation,
-            action=action,
-            outcome=outcome,
-            tags=tags,
-            links=links,
-        )
+        try:
+            return await service.add_lesson(
+                title=title,
+                lesson=lesson,
+                situation=situation,
+                action=action,
+                outcome=outcome,
+                tags=tags,
+                links=links,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(
         name="memory_search",
         description=(
-            "Найти уроки по смыслу. Поиск гибридный: dense, sparse и ColBERT, "
-            "верхушка переранжируется. Возвращает mode и degraded — если звено "
-            "расчёта старое, это видно в ответе, а не замалчивается. "
-            "tags сужают поиск до уроков со всеми указанными метками."
+            "Найти уроки по смыслу. Поиск гибридный: dense, sparse, точные слова "
+            "и ColBERT, верхушка переранжируется; результаты ниже порога "
+            "релевантности отбрасываются. Запрос — короткая поисковая фраза, а не "
+            "вопрос: главные слова и точные имена/команды — в начало (чем ближе "
+            "к началу, тем больше вес в векторном представлении); без вводных "
+            "слов, одна тема на запрос. Пустые results и hint — подходящих уроков "
+            "нет, переформулируй. Возвращает уроки: lesson_id, внутри — все версии "
+            "урока по убыванию реранкера. Ни одна версия не главная; у каждой — "
+            "revision (null — текст самого урока), title, tags, даты, коэффициенты "
+            "scores (dense, sparse, colbert, lexical, rrf, rerank) и места ranks. "
+            "Текста нет: читай memory_get_lesson, версию — с revision=<id>. "
+            "min_scores отбирает версии по нижним границам коэффициентов "
+            "(например {\"rerank\": 0.2, \"dense\": 0.5}), max_ranks — по верхним "
+            "границам мест ({\"rerank\": 3} — только первые три версии); отдаются "
+            "лишь прошедшие оба фильтра. По умолчанию отдаёт все уроки выше порога "
+            "(до rerank_limit); limit 1…50 ограничивает число уроков, версии "
+            "каждого отдаются все. tags сужают поиск до уроков со всеми указанными "
+            "метками; mode и degraded показывают, что реально работало."
         ),
     )
     async def memory_search(
         query: str,
-        limit: int = 5,
+        limit: int | None = None,
         tags: list[str] | None = None,
+        min_scores: dict[str, float] | None = None,
+        max_ranks: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        return await service.search(query, limit=limit, tags=tags)
+        try:
+            return await service.search(
+                query,
+                limit=limit,
+                tags=tags,
+                compact=True,
+                min_scores=min_scores,
+                max_ranks=max_ranks,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(
         name="memory_get_lesson",
         description=(
-            "Показать урок целиком по id. include_history=true добавит прошлые "
-            "версии с датами."
+            "Показать урок целиком по id. revision — id версии из выдачи поиска; "
+            "без него — текст самого урока. include_history=true добавит все "
+            "прошлые версии с датами."
         ),
     )
-    async def memory_get_lesson(id: int, include_history: bool = False) -> dict[str, Any]:
-        return service.get_lesson(id, include_history=include_history)
+    async def memory_get_lesson(
+        id: int, revision: int | None = None, include_history: bool = False
+    ) -> dict[str, Any]:
+        try:
+            return service.get_lesson(
+                id, include_history=include_history, revision=revision
+            )
+        except (TypeError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(
         name="memory_history",
         description=(
-            "История правок урока: прошлые версии полей и дата, когда версия "
-            "была заменена (archived_at). Номеров версий нет — есть даты."
+            "История правок урока: прошлые версии с id (revision), датами "
+            "создания, правки и замены (archived_at). Читать конкретную версию — "
+            "memory_get_lesson(revision=<id>)."
         ),
     )
     async def memory_history(id: int) -> dict[str, Any]:
-        return service.revisions(id)
+        try:
+            return service.revisions(id)
+        except (TypeError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(
         name="memory_update_lesson",
@@ -140,29 +195,37 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         tags: list[str] | None = None,
         links: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        return await service.update_lesson(
-            id,
-            title=title,
-            lesson=lesson,
-            situation=situation,
-            action=action,
-            outcome=outcome,
-            tags=tags,
-            links=links,
-        )
+        try:
+            return await service.update_lesson(
+                id,
+                title=title,
+                lesson=lesson,
+                situation=situation,
+                action=action,
+                outcome=outcome,
+                tags=tags,
+                links=links,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(
         name="memory_delete_lesson",
         description="Удалить урок по id. Действие необратимо.",
     )
     async def memory_delete_lesson(id: int) -> dict[str, Any]:
-        return service.delete_lesson(id)
+        try:
+            return service.delete_lesson(id)
+        except (TypeError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(
         name="memory_list_lessons",
         description=(
-            "Последние уроки без поиска: свежие сверху. tags — фильтр по меткам, "
-            "query — подстрока в тексте, offset — пропустить первые N."
+            "Последние уроки без поиска: свежие сверху. limit 1…50 (по умолчанию "
+            "20), offset — пропустить первые N: так листай страницами, чтобы "
+            "обойти тему целиком. tags — фильтр по меткам, query — подстрока "
+            "в тексте."
         ),
     )
     async def memory_list_lessons(
@@ -171,9 +234,12 @@ def _register_tools(server: MCPServer, service: MemoryService) -> None:
         tags: list[str] | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
-        return service.list_lessons(
-            limit=limit, offset=offset, tags=tags, query=query
-        )
+        try:
+            return service.list_lessons(
+                limit=limit, offset=offset, tags=tags, query=query
+            )
+        except (TypeError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @server.tool(
         name="memory_stats",

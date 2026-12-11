@@ -1,7 +1,8 @@
 """Живая проверка памяти на настоящей модели: уроки, перефразы, три представления.
 
 Скрипт не поднимает MCP-транспорт: он проверяет смысловую часть службы против
-живой службы расчёта (``/encode_colbert`` и ``/rerank``). Уроки кладутся в
+живой службы расчёта (``/encode_colbert`` и ``/rerank``). Служба представляется тестовым агентом
+(``onesmcp-memory-test``), чтобы телеметрия расчётчика не путала прогон с боем. Уроки кладутся в
 память в процессе, база по умолчанию — в памяти.
 
 Запуск::
@@ -15,8 +16,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import time
 
-from onesmcp_memory.config import Settings
+from onesmcp_memory import __version__
+from onesmcp_memory.config import TEST_USER_AGENT, Settings
 from onesmcp_memory.service import MemoryService
 
 LESSONS = [
@@ -28,7 +31,6 @@ LESSONS = [
         "lesson": "После правки расширения пересобрать .cfe и обновить его в базе, "
         "иначе база работает со старой сборкой.",
         "tags": ["1С", "расширения"],
-        "source": "живая проверка",
     },
     {
         "title": "Документ не проводится из-за пустого склада",
@@ -38,7 +40,6 @@ LESSONS = [
         "lesson": "Перед проведением проверять заполнение склада: пустой склад — "
         "частая причина отказа без пояснения.",
         "tags": ["1С", "проведение"],
-        "source": "живая проверка",
     },
     {
         "title": "Docker-образ не видит файл, хотя он есть в папке",
@@ -48,7 +49,6 @@ LESSONS = [
         "lesson": "Если файла нет в контейнере, сначала смотреть .dockerignore, "
         "а не Dockerfile.",
         "tags": ["docker"],
-        "source": "живая проверка",
     },
     {
         "title": "Тест провайдера падает при ответе 402",
@@ -58,7 +58,6 @@ LESSONS = [
         "lesson": "402 — внешнее состояние, а не ошибка кода: не подменять ответ "
         "заглушкой и не прятать падение теста.",
         "tags": ["routerai", "тесты"],
-        "source": "живая проверка",
     },
     {
         "title": "Замок расчёта завис и держит очередь",
@@ -68,7 +67,6 @@ LESSONS = [
         "lesson": "onesmcp_gpu_lock_ttl должен переживать самый длинный батч; "
         "если очередь стоит дольше, искать зависший процесс.",
         "tags": ["вычислитель"],
-        "source": "живая проверка",
     },
 ]
 
@@ -92,8 +90,9 @@ QUERIES = [
 
 async def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:60175")
+    parser.add_argument("--url", default="http://nas.local:60174")
     args = parser.parse_args()
+    print(f"onesmcp-memory {__version__}, расчётчик {args.url}, агент {TEST_USER_AGENT}")
 
     settings = Settings(
         db_path=":memory:",
@@ -102,6 +101,7 @@ async def main() -> int:
         candidate_limit=50,
         colbert_limit=20,
         rerank_limit=5,
+        user_agent=TEST_USER_AGENT,
     )
     service = MemoryService(settings)
     failures: list[str] = []
@@ -130,8 +130,13 @@ async def main() -> int:
         )
 
         for query, expected_title in QUERIES:
+            started = time.perf_counter()
             result = await service.search(query, limit=3)
-            check(result["mode"] == "dense+sparse+colbert+rerank", f"«{query}»: режим {result['mode']}")
+            seconds = time.perf_counter() - started
+            check(
+                result["mode"] == "dense+sparse+colbert+rerank",
+                f"«{query}»: режим {result['mode']}, {seconds:.2f} с",
+            )
             check(result["degraded"] == [], f"«{query}»: деградации нет {result['degraded']}")
             if not result["results"]:
                 check(False, f"«{query}»: пустая выдача")
@@ -172,6 +177,56 @@ async def main() -> int:
             (rare_top.get("scores", {}).get("sparse") or 0.0) > 0.0,
             f"  лексический вес найден: {rare_top.get('scores', {}).get('sparse')}",
         )
+
+        # Модели отдаётся урок с вложенными версиями, а не плоская строка.
+        first_id = ids[LESSONS[0]["title"]]
+        await service.update_lesson(
+            first_id,
+            lesson=LESSONS[0]["lesson"] + " Проверено на боевом расчётчике.",
+        )
+        started = time.perf_counter()
+        versions = await service.search(QUERIES[0][0], compact=True)
+        seconds = time.perf_counter() - started
+        group = next(
+            (item for item in versions["results"] if item["lesson_id"] == first_id),
+            None,
+        )
+        check(group is not None, f"урок с правкой попал в выдачу, {seconds:.2f} с")
+        if group is not None:
+            rows = group["versions"]
+            check(set(group) == {"lesson_id", "versions"}, "корень — урок, версии вложены")
+            check(len(rows) == 2, f"отданы обе версии: {len(rows)}")
+            check(
+                [row["ranks"]["rerank"] for row in rows] == [1, 2],
+                "версии упорядочены реранкером",
+            )
+            check(
+                all("current" not in row for row in rows),
+                "главной версии нет",
+            )
+            check(
+                all("lesson" not in row for row in rows),
+                "текста урока в выдаче нет",
+            )
+            kept = await service.search(
+                QUERIES[0][0], compact=True, max_ranks={"rerank": 1}
+            )
+            group = next(
+                (
+                    item
+                    for item in kept["results"]
+                    if item["lesson_id"] == first_id
+                ),
+                None,
+            )
+            check(
+                group is not None and len(group["versions"]) == 1,
+                "фильтр max_ranks оставил одну версию",
+            )
+            print(
+                f"       версий в выдаче: {len(rows)}, "
+                f"с фильтром: {len(group['versions']) if group else 0}"
+            )
 
         stats = service.stats()
         check(stats["lessons"] == len(LESSONS), f"в памяти {stats['lessons']} уроков")

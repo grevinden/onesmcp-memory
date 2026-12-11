@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from onesmcp_memory.config import Settings
 from onesmcp_memory.server import INSTRUCTIONS, build_server
@@ -70,6 +71,12 @@ async def test_history_tool_reports_dated_versions(built):
     assert fetched.structured_content["title"] == "Второй"
     assert fetched.structured_content["revisions"][0]["title"] == "Первый"
 
+    revision_id = payload["revisions"][0]["id"]
+    old = await server.call_tool(
+        "memory_get_lesson", {"id": lesson_id, "revision": revision_id}
+    )
+    assert old.structured_content["title"] == "Первый"
+
 
 async def test_add_search_get_delete_through_tools(built):
     server, _service = built
@@ -91,8 +98,15 @@ async def test_add_search_get_delete_through_tools(built):
         "memory_search", {"query": "проведение документа", "limit": 3}
     )
     result = found.structured_content
-    assert result["results"][0]["id"] == lesson_id
+    item = result["results"][0]
+    assert item["lesson_id"] == lesson_id
     assert result["mode"] == "dense+sparse+colbert+rerank"
+    # Агенту — урок с вложенными версиями и оценками, без текста.
+    assert "lesson" not in item
+    assert "current" not in item["versions"][0]
+    assert item["versions"][0]["revision"] is None
+    assert item["versions"][0]["scores"]["rerank"] is not None
+    assert item["versions"][0]["ranks"]["rerank"] == 1
 
     fetched = await server.call_tool("memory_get_lesson", {"id": lesson_id})
     assert fetched.structured_content["title"] == "Ошибка проведения документа"
@@ -114,6 +128,25 @@ async def test_tool_validation_error_is_visible(built):
         await server.call_tool("memory_add_lesson", {"title": " ", "lesson": "вывод"})
     # Причина не теряется: клиент видит, какое поле не так.
     assert "title" in str(caught.value.__cause__)
+
+
+async def test_expected_errors_reach_the_model(built):
+    server, _service = built
+
+    with pytest.raises(ToolError, match="1…50"):
+        await server.call_tool("memory_list_lessons", {"limit": 100})
+    with pytest.raises(ToolError, match="не найден"):
+        await server.call_tool("memory_get_lesson", {"id": 999})
+
+
+async def test_search_description_teaches_query_wording(built):
+    server, _service = built
+
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    text = tools["memory_search"].description.casefold()
+    assert "в начало" in text
+    assert "одна тема" in text
+    assert "порог" in text
 
 
 async def test_health_route(built):

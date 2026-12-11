@@ -8,15 +8,22 @@
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import Self
 
 import httpx
 
+from .config import DEFAULT_USER_AGENT
 from .models import VectorSet
 
 _ERROR_BODY_LIMIT = 400
+_CONNECT_TIMEOUT = 15.0
+_RETRY_AFTER_MAX = 300.0
+_BUSY_PAUSE = 0.25
+_log = logging.getLogger(__name__)
 
 
 class EmbeddingsError(RuntimeError):
@@ -46,15 +53,19 @@ class EmbeddingsClient:
         self,
         base_url: str,
         *,
-        embeddings_timeout: float = 180.0,
-        rerank_timeout: float = 180.0,
+        embeddings_timeout: float = 0.0,
+        rerank_timeout: float = 0.0,
         capabilities_ttl: float = 300.0,
+        retry_pause: float = 5.0,
+        user_agent: str = DEFAULT_USER_AGENT,
         http: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.embeddings_timeout = embeddings_timeout
         self.rerank_timeout = rerank_timeout
         self.capabilities_ttl = capabilities_ttl
+        self.retry_pause = retry_pause
+        self.user_agent = user_agent
         self._http = http
         self._own_http = http is None
         self._colbert_supported: bool | None = None
@@ -159,7 +170,9 @@ class EmbeddingsClient:
     async def stats(self) -> dict | None:
         try:
             response = await self.http.get(
-                f"{self.base_url}/stats", timeout=5.0
+                f"{self.base_url}/stats",
+                timeout=5.0,
+                headers=self._headers(),
             )
             response.raise_for_status()
             payload = response.json()
@@ -181,44 +194,106 @@ class EmbeddingsClient:
         self._checked_at = time.monotonic()
 
     async def _post(self, path: str, payload: dict, timeout: float) -> dict:
+        """Запрос к вычислителю, который не отказывает из-за занятости.
+
+        Видеокарта может быть занята другим расчётом, а служба — ставить запрос
+        в очередь или отвечать 503. Ждать дольше — дешевле, чем отказать: агент,
+        получив тайм-аут, уйдёт искать обходные пути, и его придётся возвращать
+        к задаче. Поэтому ожидание одного ответа по умолчанию без предела
+        (``timeout=0``), а занятость и обрывы по времени повторяются, пока
+        служба не ответит. Настоящие ошибки — нет соединения, HTTP 4xx/5xx
+        кроме 429/503, мусор в ответе — возвращаются сразу.
+        """
+        pause = max(0.0, self.retry_pause)
+        while True:
+            response: httpx.Response | None = None
+            try:
+                response = await self.http.post(
+                    f"{self.base_url}{path}",
+                    json=payload,
+                    timeout=self._timeout(timeout),
+                    headers=self._headers(),
+                )
+            except httpx.ConnectError as error:
+                raise EmbeddingsUnavailable(
+                    f"служба расчёта недоступна по адресу {self.base_url}: {error}"
+                ) from None
+            except httpx.ConnectTimeout as error:
+                # Соединение не установилось — это не занятость, а недоступность.
+                raise EmbeddingsUnavailable(
+                    f"служба расчёта не приняла соединение за "
+                    f"{_CONNECT_TIMEOUT:.0f} с: {error}"
+                ) from None
+            except httpx.TimeoutException as error:
+                # Не отказ: служба может считать долго. Ждём и переспрашиваем.
+                _log.warning(
+                    "служба расчёта не ответила за отведённое время (%s): "
+                    "ждём %.0f с и повторяем — %s",
+                    path,
+                    pause,
+                    error,
+                )
+                await self._wait(pause)
+                continue
+            except httpx.HTTPError as error:
+                raise EmbeddingsError(
+                    f"служба расчёта: сбой соединения ({path}): {error}"
+                ) from None
+            if response.status_code in (404, 405):
+                raise _RouteMissing(path)
+            if response.status_code in (429, 503):
+                pause = max(pause, self._retry_after(response), _BUSY_PAUSE)
+                _log.warning(
+                    "служба расчёта занята (%s, HTTP %s): ждём %.0f с и повторяем",
+                    path,
+                    response.status_code,
+                    pause,
+                )
+                await self._wait(pause)
+                continue
+            if response.status_code >= 400:
+                raise EmbeddingsError(
+                    f"служба расчёта ответила HTTP {response.status_code} "
+                    f"({path}): {_error_text(response)}"
+                )
+            try:
+                payload_data = response.json()
+            except ValueError:
+                raise EmbeddingsError(
+                    f"служба расчёта вернула не JSON ({path})"
+                ) from None
+            if not isinstance(payload_data, dict):
+                raise EmbeddingsError(f"служба расчёта вернула не объект ({path})")
+            return payload_data
+
+    def _headers(self) -> dict[str, str]:
+        """User-Agent: телеметрия расчётчика отличает приложение от прогонов."""
+        user_agent = (self.user_agent or "").strip()
+        return {"User-Agent": user_agent} if user_agent else {}
+
+    def _timeout(self, read_timeout: float) -> httpx.Timeout:
+        """Соединение — коротко, ответ — сколько нужно (0 — без предела)."""
+        return httpx.Timeout(
+            connect=_CONNECT_TIMEOUT,
+            read=None if read_timeout <= 0 else read_timeout,
+            write=None,
+            pool=None,
+        )
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> float:
+        raw = response.headers.get("Retry-After")
+        if not raw:
+            return 0.0
         try:
-            response = await self.http.post(
-                f"{self.base_url}{path}", json=payload, timeout=timeout
-            )
-        except httpx.TimeoutException:
-            raise EmbeddingsUnavailable(
-                f"служба расчёта не ответила за {timeout:.0f} с ({path})"
-            ) from None
-        except httpx.ConnectError as error:
-            raise EmbeddingsUnavailable(
-                f"служба расчёта недоступна по адресу {self.base_url}: {error}"
-            ) from None
-        except httpx.HTTPError as error:
-            raise EmbeddingsError(
-                f"служба расчёта: сбой соединения ({path}): {error}"
-            ) from None
-        if response.status_code in (404, 405):
-            raise _RouteMissing(path)
-        if response.status_code == 503:
-            retry_after = response.headers.get("Retry-After")
-            suffix = f", повторите через {retry_after} с" if retry_after else ""
-            raise EmbeddingsError(
-                f"служба расчёта занята ({path}){suffix}"
-            )
-        if response.status_code >= 400:
-            raise EmbeddingsError(
-                f"служба расчёта ответила HTTP {response.status_code} "
-                f"({path}): {_error_text(response)}"
-            )
-        try:
-            payload = response.json()
+            return min(max(float(raw), 0.0), _RETRY_AFTER_MAX)
         except ValueError:
-            raise EmbeddingsError(
-                f"служба расчёта вернула не JSON ({path})"
-            ) from None
-        if not isinstance(payload, dict):
-            raise EmbeddingsError(f"служба расчёта вернула не объект ({path})")
-        return payload
+            return 0.0
+
+    @staticmethod
+    async def _wait(pause: float) -> None:
+        if pause > 0.0:
+            await asyncio.sleep(pause)
 
     def _parse_vectors(
         self, payload: dict, texts: list[str], *, expected: str, mode: str

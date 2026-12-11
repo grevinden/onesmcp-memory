@@ -194,4 +194,181 @@ async def test_stats(service: MemoryService):
         "colbert": 1,
     }
     assert stats["colbert_max_tokens"] == 64
+    assert stats["min_rerank"] == 0.02
     assert stats["db_bytes"] > 0
+
+
+async def test_search_compact_returns_lesson_with_versions(service: MemoryService):
+    created = await service.add_lesson(**LESSON)
+
+    result = await service.search("ошибка проведения документа", compact=True)
+    item = result["results"][0]
+
+    # Корень — урок, версии вложены; ни одна версия не объявлена главной.
+    assert item["lesson_id"] == created["id"]
+    assert set(item) == {"lesson_id", "versions"}
+    version = item["versions"][0]
+    assert version["revision"] is None
+    assert "current" not in version
+    assert version["title"] == LESSON["title"]
+    assert version["tags"] == ["1С", "проведение"]
+    assert "lesson" not in version
+    assert "situation" not in version
+    assert version["scores"]["rerank"] is not None
+    assert version["scores"]["lexical"] == 1.0
+    assert version["scores"]["rrf"] > 0
+    assert version["ranks"]["dense"] == 1
+    assert version["ranks"]["rerank"] == 1
+
+
+async def test_search_compact_returns_all_versions_in_rerank_order(
+    settings: Settings, fake_client: FakeClient
+):
+    class VersionRerankClient(FakeClient):
+        async def rerank(self, query, candidates):
+            self.rerank_calls.append((query, list(candidates)))
+            return [
+                1.0 if "старая" in text.casefold() else 0.5
+                for _identifier, text in candidates
+            ], None
+
+    service = MemoryService(settings, client=VersionRerankClient())
+    try:
+        created = await service.add_lesson(
+            title="Версия старая", lesson="Проверка версий"
+        )
+        await service.update_lesson(created["id"], title="Версия новая")
+        result = await service.search("версия", compact=True)
+        item = result["results"][0]
+        versions = item["versions"]
+        old = versions[0]
+        fetched = service.get_lesson(created["id"], revision=old["revision"])
+    finally:
+        service.store.close()
+
+    # Все версии урока — вложенный список; порядок задал реранкер.
+    assert item["lesson_id"] == created["id"]
+    assert len(versions) == 2
+    assert old["revision"] is not None
+    assert old["title"] == "Версия старая"
+    assert old["scores"]["rerank"] == 1.0
+    assert old["ranks"]["rerank"] == 1
+    assert versions[1]["scores"]["rerank"] == 0.5
+    assert versions[1]["ranks"]["rerank"] == 2
+    assert old["scores"]["dense"] is not None
+    assert old["scores"]["sparse"] is not None
+    assert old["scores"]["colbert"] is not None
+    assert old["scores"]["lexical"] == 1.0
+    assert old["scores"]["rrf"] > 0
+    assert old["ranks"]["dense"] is not None
+    assert "lesson" not in old
+    assert "current" not in old
+    assert fetched["title"] == "Версия старая"
+
+
+async def test_search_filters_versions_by_scores_and_ranks(
+    settings: Settings, fake_client: FakeClient
+):
+    class VersionRerankClient(FakeClient):
+        async def rerank(self, query, candidates):
+            self.rerank_calls.append((query, list(candidates)))
+            return [
+                1.0 if "старая" in text.casefold() else 0.5
+                for _identifier, text in candidates
+            ], None
+
+    service = MemoryService(settings, client=VersionRerankClient())
+    try:
+        created = await service.add_lesson(
+            title="Версия старая", lesson="Проверка версий"
+        )
+        await service.update_lesson(created["id"], title="Версия новая")
+
+        by_score = await service.search(
+            "версия", compact=True, min_scores={"rerank": 0.9}
+        )
+        by_rank = await service.search(
+            "версия", compact=True, max_ranks={"rerank": 1}
+        )
+        nothing = await service.search(
+            "версия", compact=True, min_scores={"rerank": 1.5}
+        )
+    finally:
+        service.store.close()
+
+    # Фильтры оставляют только те версии, которые в них попадают.
+    kept = by_score["results"][0]["versions"]
+    assert [item["revision"] is not None for item in kept] == [True]
+    assert by_rank["results"][0]["versions"] == kept
+    assert by_rank["filtered"] == 1
+    assert nothing["results"] == []
+    assert nothing["filtered"] == 2
+    assert "фильтры" in nothing["hint"].casefold()
+
+
+async def test_search_rejects_unknown_filters(service: MemoryService):
+    with pytest.raises(ValueError, match="min_scores"):
+        await service.search("версия", min_scores={"similarity": 0.5})
+    with pytest.raises(ValueError, match="max_ranks"):
+        await service.search("версия", max_ranks={"rrf": 1})
+    with pytest.raises(ValueError, match="начинается"):
+        await service.search("версия", max_ranks={"rerank": 0})
+
+
+async def test_get_unknown_revision(service: MemoryService):
+    created = await service.add_lesson(**LESSON)
+
+    with pytest.raises(ValueError, match="не найдена"):
+        service.get_lesson(created["id"], revision=999999)
+
+
+async def test_search_below_threshold_returns_empty_with_hint(service: MemoryService):
+    await service.add_lesson(**LESSON)
+
+    result = await service.search("как приготовить борщ")
+
+    assert result["results"] == []
+    assert result["min_rerank"] == 0.02
+    assert result["below_threshold"] == 1
+    assert "порог" in result["hint"].casefold()
+
+
+async def test_exact_token_survives_threshold_and_sorts_first(
+    settings: Settings, fake_client: FakeClient
+):
+    class ExactLowRerankClient(FakeClient):
+        async def rerank(self, query, candidates):
+            scores = [
+                0.01 if "sqlpwd" in text.casefold() else 0.5
+                for _identifier, text in candidates
+            ]
+            return scores, None
+
+    service = MemoryService(settings, client=ExactLowRerankClient())
+    try:
+        exact = await service.add_lesson(
+            title="Пароль автономного сервера",
+            lesson="Передавать через sqlpwd.txt",
+        )
+        other = await service.add_lesson(title="Другое", lesson="Обычный урок")
+        result = await service.search("sqlpwd")
+        compact = await service.search("sqlpwd", compact=True)
+        strict = await service.search(
+            "sqlpwd", compact=True, min_scores={"rerank": 0.2}
+        )
+    finally:
+        service.store.close()
+
+    first = result["results"][0]
+    assert first["id"] == exact["id"]
+    assert first["exact_match"] is True
+    assert first["scores"]["rerank"] == 0.01
+
+    groups = {item["lesson_id"]: item["versions"] for item in compact["results"]}
+    assert groups[exact["id"]][0]["ranks"]["lexical"] == 1
+    # Урок без слов запроса не получает место в канале точных слов.
+    assert groups[other["id"]][0]["ranks"]["lexical"] is None
+
+    # Фильтр модели строгий: exact_match не обходит нижнюю границу.
+    assert [item["lesson_id"] for item in strict["results"]] == [other["id"]]
+    assert strict["filtered"] >= 1

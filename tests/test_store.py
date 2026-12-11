@@ -57,6 +57,26 @@ def test_update_missing_returns_false(store: Store):
     assert store.delete(999) is False
 
 
+def test_lexical_hits_are_word_bounded_and_casefold(store: Store):
+    first = store.add(
+        LessonInput(title="Хранилище", lesson="Пароль в sqlpwd.txt"),
+        vector_for("хранилище"),
+        "hash-1",
+    )
+    second = store.add(
+        LessonInput(title="Заметка", lesson="Pwd и internet"),
+        vector_for("заметка"),
+        "hash-2",
+    )
+
+    assert store.lexical_hits(["SQLPWD"]) == {first: 1}
+    # Подстрока «pwd» внутри sqlpwd словом не считается, а отдельное Pwd — да.
+    assert store.lexical_hits(["pwd"]) == {second: 1}
+    # «net» внутри internet — не отдельное слово.
+    assert store.lexical_hits(["net"]) == {}
+    assert store.lexical_hits([]) == {}
+
+
 def test_list_and_tag_filter(store: Store):
     first = store.add(LESSON, vector_for("первый"), "hash-1")
     second = store.add(
@@ -126,3 +146,40 @@ def test_text_for_matches_embedding_text(store: Store):
     assert text.startswith("Ошибка проведения документа")
     assert "Урок: Проверять заполнение склада до проведения" in text
     assert "Метки: 1С, проведение" in text
+
+
+def test_text_for_includes_links(store: Store):
+    from onesmcp_memory.models import Link
+
+    lesson_id = store.add(
+        LessonInput(
+            title="Ссылки",
+            lesson="Вывод",
+            links=(Link("https://example.com", "Документация"),),
+        ),
+        vector_for("ссылки вывод"),
+        "hash-links",
+    )
+
+    text = store.text_for(store.get(lesson_id))
+    # Реранкер видит ровно тот текст, который уходил в эмбеддинг.
+    assert "Ссылки: Документация — https://example.com" in text
+
+
+def test_lexical_hits_ignore_link_json_keys(store: Store):
+    from onesmcp_memory.models import Link
+
+    lesson_id = store.add(
+        LessonInput(
+            title="Ссылка",
+            lesson="Вывод",
+            links=(Link("https://example.com", "Документация"),),
+        ),
+        vector_for("ссылка вывод"),
+        "hash-links",
+    )
+
+    # Ключи JSON — не слова урока: «url» и «description» не находятся.
+    assert store.lexical_hits(["url"]) == {}
+    assert store.lexical_hits(["description"]) == {}
+    assert store.lexical_hits(["документация"]) == {lesson_id: 1}

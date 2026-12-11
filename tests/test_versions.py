@@ -223,6 +223,10 @@ async def test_embeddings_status_reports_capabilities(service: MemoryService):
     assert status["reachable"] is True
     assert status["capabilities"] == ["dense", "sparse", "colbert"]
     assert status["latency_ms"] >= 0
+    # Поля боевого /stats, а не выдуманные имена: панель показывает модель.
+    assert status["model"] == "fake"
+    assert status["device"] == "cpu"
+    assert status["rerank"] is True
 
 
 def test_store_revisions_are_dated_and_ordered(settings):

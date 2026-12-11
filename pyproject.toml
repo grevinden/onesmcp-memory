@@ -33,6 +33,9 @@ packages = ["onesmcp_memory"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: проверки на боевом расчётчике (nas.local:60174); подменять CPU нельзя",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]

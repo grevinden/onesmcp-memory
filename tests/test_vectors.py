@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
 
+from onesmcp_memory.config import TEST_USER_AGENT, Settings
 from onesmcp_memory.vectors import (
     EmbeddingsClient,
     EmbeddingsError,
@@ -144,16 +146,46 @@ async def test_connect_error_is_unavailable():
         await client.close()
 
 
-async def test_timeout_is_unavailable():
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("долго", request=request)
+async def test_timeout_is_retried_not_refused():
+    attempts: list[str] = []
 
-    client = _client(handler, embeddings_timeout=7)
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.path)
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("долго", request=request)
+        return httpx.Response(200, json={"vectors": [_vector([1.0, 0.0])]})
+
+    client = _client(handler, embeddings_timeout=7, retry_pause=0)
     try:
-        with pytest.raises(EmbeddingsUnavailable, match="не ответила за 7 с"):
-            await client.encode(["текст"])
+        vectors, mode = await client.encode(["текст"])
     finally:
         await client.close()
+
+    # Тайм-аут — не отказ: запрос повторён, ответ получен.
+    assert len(attempts) == 2
+    assert mode == "dense+sparse+colbert"
+    assert vectors[0].representations == ("dense", "sparse", "colbert")
+
+
+async def test_busy_service_is_awaited():
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) == 1:
+            return httpx.Response(503, headers={"Retry-After": "0"}, json={})
+        return httpx.Response(200, json={"scores": [0.9, 0.1]})
+
+    client = _client(handler, retry_pause=0)
+    try:
+        scores, reason = await client.rerank("запрос", [("1", "а"), ("2", "б")])
+    finally:
+        await client.close()
+
+    # Занятая видеокарта — повод подождать, а не отказать.
+    assert len(attempts) == 2
+    assert scores == [0.9, 0.1]
+    assert reason is None
 
 
 async def test_server_error_is_explained():
@@ -225,7 +257,7 @@ async def test_rerank_empty_candidates_does_not_call_service():
 
 async def test_rerank_failure_is_reported_not_raised():
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, headers={"Retry-After": "3"}, json={"error": "занято"})
+        return httpx.Response(500, json={"error": "модель не загрузилась"})
 
     client = _client(handler)
     try:
@@ -235,8 +267,8 @@ async def test_rerank_failure_is_reported_not_raised():
 
     assert scores is None
     assert reason is not None
-    assert "занята" in reason
-    assert "3" in reason
+    assert "HTTP 500" in reason
+    assert "модель не загрузилась" in reason
 
 
 async def test_rerank_partial_scores_are_refused():
@@ -275,5 +307,53 @@ async def test_stats_none_when_unreachable():
     client = _client(handler)
     try:
         assert await client.stats() is None
+    finally:
+        await client.close()
+
+
+async def test_user_agent_identifies_application_and_test_runs():
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["user-agent"])
+        return httpx.Response(200, json={"scores": [0.9]})
+
+    client = _client(handler)
+    try:
+        await client.rerank("запрос", [("1", "а")])
+    finally:
+        await client.close()
+
+    # Боевой режим называет приложение: телеметрия расчётчика это показывает.
+    assert seen == ["onesmcp-memory"]
+
+    client = _client(handler, user_agent=TEST_USER_AGENT)
+    try:
+        await client.rerank("запрос", [("1", "а")])
+    finally:
+        await client.close()
+
+    # Прогон обязан представляться тестовым агентом, а не боевым.
+    assert seen[-1] == "onesmcp-memory-test"
+
+
+def test_settings_name_application_and_allow_test_agent(monkeypatch):
+    settings = Settings(db_path=Path(":memory:"))
+    # По умолчанию — приложение с версией, а не безымянный httpx.
+    assert settings.user_agent.startswith("onesmcp-memory/")
+    assert settings.user_agent != TEST_USER_AGENT
+
+    monkeypatch.setenv("ONESMCP_MEMORY_USER_AGENT", TEST_USER_AGENT)
+    assert Settings.from_env().user_agent == TEST_USER_AGENT
+
+
+async def test_connect_timeout_is_unavailable():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("нет соединения", request=request)
+
+    client = _client(handler, embeddings_timeout=7, retry_pause=0)
+    try:
+        with pytest.raises(EmbeddingsUnavailable, match="не приняла соединение"):
+            await client.encode(["текст"])
     finally:
         await client.close()

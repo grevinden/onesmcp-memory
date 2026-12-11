@@ -9,6 +9,7 @@ from onesmcp_memory.search import (
     Searcher,
     cosine_scores,
     maxsim,
+    query_tokens,
     rrf_contribution,
     sparse_scores,
 )
@@ -141,3 +142,38 @@ def test_searcher_colbert_absent_is_reported(settings: Settings, store: Store):
     )
     assert used is False
     assert enriched[0].colbert is None
+
+
+def test_query_tokens_drop_stopwords_and_short_words():
+    assert query_tokens("Как настроить 1cv8 для sqlpwd") == [
+        "настроить",
+        "1cv8",
+        "sqlpwd",
+    ]
+
+
+def test_searcher_marks_exact_token_match(settings: Settings, store: Store):
+    target = store.add(
+        LessonInput(title="Автономный сервер", lesson="Пароль: sqlpwd.txt"),
+        vector_for("сервер пароль"),
+        "hash-1",
+    )
+    other = store.add(
+        LessonInput(title="Другое", lesson="Совсем не о том"),
+        vector_for("другое"),
+        "hash-2",
+    )
+    searcher = Searcher(store, settings)
+
+    ranked = searcher.rank(
+        vector_for("редкий технический токен"), tokens=("sqlpwd",)
+    )
+    assert ranked is not None
+    candidates, _total = ranked
+    by_id = {candidate.lesson_id: candidate for candidate in candidates}
+
+    assert by_id[target].exact is True
+    assert by_id[target].lexical == 1.0
+    assert by_id[target].rank_lexical == 1
+    assert by_id[other].lexical == 0.0
+    assert by_id[other].exact is False

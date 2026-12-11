@@ -10,8 +10,16 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import __version__
+
 DEFAULT_PORT = 49510
 DEFAULT_EMBEDDINGS_URL = "http://127.0.0.1:60174"
+
+# Как служба представляется расчётчику в User-Agent: телеметрия показывает
+# «IP · приложение». Боевой режим называет приложение, проверки — тестовый агент,
+# чтобы в телеметрии не путать живой трафик с прогонами.
+DEFAULT_USER_AGENT = "onesmcp-memory"
+TEST_USER_AGENT = "onesmcp-memory-test"
 
 
 def default_data_dir() -> Path:
@@ -54,14 +62,18 @@ class Settings:
     embeddings_url: str = DEFAULT_EMBEDDINGS_URL
     host: str = "127.0.0.1"
     port: int = DEFAULT_PORT
-    embeddings_timeout: float = 180.0
-    rerank_timeout: float = 180.0
+    # Предел ожидания одного ответа; 0 — ждать сколько потребуется. Тайм-аут
+    # не отказ: клиент переспрашивает, пока служба занята или считает.
+    embeddings_timeout: float = 0.0
+    rerank_timeout: float = 0.0
     colbert_max_tokens: int = 256
     candidate_limit: int = 200
     colbert_limit: int = 100
     rerank_limit: int = 30
+    min_rerank: float = 0.02
     rrf_k: int = 60
     capabilities_ttl: float = 300.0
+    user_agent: str = f"{DEFAULT_USER_AGENT}/{__version__}"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -78,14 +90,19 @@ class Settings:
             ).rstrip("/"),
             host=_env("ONESMCP_MEMORY_HOST", "127.0.0.1"),
             port=_env_int("ONESMCP_MEMORY_PORT", DEFAULT_PORT),
-            embeddings_timeout=_env_float("ONESMCP_MEMORY_EMBEDDINGS_TIMEOUT", 180.0),
-            rerank_timeout=_env_float("ONESMCP_MEMORY_RERANK_TIMEOUT", 180.0),
+            embeddings_timeout=_env_float("ONESMCP_MEMORY_EMBEDDINGS_TIMEOUT", 0.0),
+            rerank_timeout=_env_float("ONESMCP_MEMORY_RERANK_TIMEOUT", 0.0),
             colbert_max_tokens=_env_int("ONESMCP_MEMORY_COLBERT_MAX_TOKENS", 256),
             candidate_limit=_env_int("ONESMCP_MEMORY_CANDIDATE_LIMIT", 200),
             colbert_limit=_env_int("ONESMCP_MEMORY_COLBERT_LIMIT", 100),
             rerank_limit=_env_int("ONESMCP_MEMORY_RERANK_LIMIT", 30),
+            min_rerank=_env_float("ONESMCP_MEMORY_MIN_RERANK", 0.02),
             rrf_k=_env_int("ONESMCP_MEMORY_RRF_K", 60),
             capabilities_ttl=_env_float("ONESMCP_MEMORY_CAPABILITIES_TTL", 300.0),
+            user_agent=_env(
+                "ONESMCP_MEMORY_USER_AGENT",
+                f"{DEFAULT_USER_AGENT}/{__version__}",
+            ),
         )
 
     def validate(self) -> None:
@@ -110,6 +127,24 @@ class Settings:
             raise SystemExit(
                 "ONESMCP_MEMORY_RERANK_LIMIT не может быть больше "
                 "ONESMCP_MEMORY_CANDIDATE_LIMIT"
+            )
+        for name, value in (
+            ("EMBEDDINGS_TIMEOUT", self.embeddings_timeout),
+            ("RERANK_TIMEOUT", self.rerank_timeout),
+        ):
+            if value < 0:
+                raise SystemExit(
+                    f"ONESMCP_MEMORY_{name}: допустимо 0 или больше, 0 — ждать "
+                    f"ответа без предела, получено {value}"
+                )
+        if not 0.0 <= self.min_rerank <= 1.0:
+            raise SystemExit(
+                "ONESMCP_MEMORY_MIN_RERANK: допустимо 0…1, "
+                f"получено {self.min_rerank}"
+            )
+        if not self.user_agent.strip() or len(self.user_agent) > 200:
+            raise SystemExit(
+                "ONESMCP_MEMORY_USER_AGENT: нужна непустая строка до 200 символов"
             )
         if not 1 <= self.port <= 65535:
             raise SystemExit(f"ONESMCP_MEMORY_PORT: недопустимый порт {self.port}")

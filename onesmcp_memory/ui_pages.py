@@ -37,6 +37,7 @@ SCORE_ROWS = (
     ("dense", "dense"),
     ("sparse", "sparse"),
     ("colbert", "ColBERT"),
+    ("lexical", "точные слова"),
     ("rrf", "RRF"),
     ("rerank", "rerank"),
 )
@@ -469,7 +470,8 @@ def _render_search_results(container, payload: dict) -> None:
                 empty_state(
                     "search_off",
                     "Ничего не найдено",
-                    "Попробуйте короче или снимите фильтр по меткам.",
+                    "Попробуйте короче, другими словами или снимите фильтр "
+                    "по меткам: результаты ниже порога не показываются.",
                 )
             return
 

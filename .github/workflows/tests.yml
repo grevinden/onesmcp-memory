@@ -23,8 +23,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      # Живые тесты (tests/test_live.py) требуют боевой расчётчик в локальной
+      # сети, из GitHub Actions он недоступен. Полная проверка — локально:
+      # uv run pytest -q (без -m, живые тесты обязательны).
       - name: Run unit tests
-        run: uv run pytest -q
+        run: uv run pytest -q -m "not live"
 
       - name: Lint
         run: uv run ruff check .

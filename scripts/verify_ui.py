@@ -125,7 +125,11 @@ def main() -> None:
         if "dense" not in mode:
             raise SystemExit(f"поиск вернул неожиданный режим: {mode}")
         print(f"ok   поиск: mode={mode}, degraded={search.get('degraded')}")
-        first = search["results"][0]["title"] if search.get("results") else ""
+        first = (
+            search["results"][0]["versions"][0]["title"]
+            if search.get("results")
+            else ""
+        )
         if first:
             page = get(f"{base}/search?q=" + urllib.parse.quote(first))
             if html.escape(first) not in page:

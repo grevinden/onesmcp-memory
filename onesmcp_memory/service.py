@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from urllib.parse import urlsplit
 
@@ -15,8 +16,15 @@ import anyio
 from . import __version__
 from .config import Settings
 from .models import Lesson, LessonInput, Link, VectorSet, embedding_text
-from .search import Candidate, Searcher
-from .store import Store, utc_now
+from .search import (
+    Candidate,
+    Searcher,
+    colbert_score,
+    dense_score,
+    query_tokens,
+    sparse_score,
+)
+from .store import Store, has_token, utc_now
 from .vectors import EmbeddingsClient, EmbeddingsError
 
 MAX_TITLE = 300
@@ -132,6 +140,109 @@ def _as_input(lesson: Lesson) -> LessonInput:
     )
 
 
+def _revision_lexical(
+    revision: dict[str, object], tokens: tuple[str, ...]
+) -> tuple[float, bool]:
+    """Точные слова в прошлой версии: те же границы, что у текущих уроков."""
+    if not tokens:
+        return 0.0, False
+    parts = [
+        str(revision[field])
+        for field in ("title", "lesson", "situation", "action", "outcome")
+    ]
+    parts.extend(str(tag) for tag in revision["tags"])  # type: ignore[union-attr]
+    parts.extend(
+        f"{item.get('description', '')} {item.get('url', '')}"
+        for item in revision["links"]  # type: ignore[union-attr]
+    )
+    text = " ".join(parts).casefold()
+    hits = sum(1 for token in tokens if has_token(text, token))
+    return hits / len(tokens), hits == len(tokens)
+
+
+SCORE_CHANNELS = ("dense", "sparse", "colbert", "lexical")
+SCORE_KEYS = (*SCORE_CHANNELS, "rrf", "rerank")
+RANK_KEYS = (*SCORE_CHANNELS, "rerank")
+
+
+def _version_order(row: dict[str, object]) -> tuple[float, float, str]:
+    """Порядок версий задаёт реранкер; при равенстве — RRF и свежесть даты."""
+    scores = row["scores"]
+    if not isinstance(scores, dict):
+        return (float("-inf"), 0.0, "")
+    rerank = scores.get("rerank")
+    return (
+        float("-inf") if rerank is None else float(rerank),
+        float(scores.get("rrf") or 0.0),
+        str(row["updated_at"]),
+    )
+
+
+def _number(value: object, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name}: ожидается число")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name}: нужно конечное число")
+    return number
+
+
+def _score_filters(value: dict[str, float] | None) -> dict[str, float]:
+    """Нижние границы коэффициентов: версия проходит, если не ниже каждой."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError("min_scores: ожидается объект {коэффициент: минимум}")
+    cleaned: dict[str, float] = {}
+    for key, raw in value.items():
+        if key not in SCORE_KEYS:
+            raise ValueError(
+                f"min_scores: неизвестный коэффициент {key!r}; "
+                f"допустимо: {', '.join(SCORE_KEYS)}"
+            )
+        cleaned[key] = _number(raw, name=f"min_scores[{key}]")
+    return cleaned
+
+
+def _rank_filters(value: dict[str, int] | None) -> dict[str, int]:
+    """Верхние границы мест: версия проходит, если место не дальше каждой."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError("max_ranks: ожидается объект {коэффициент: место}")
+    cleaned: dict[str, int] = {}
+    for key, raw in value.items():
+        if key not in RANK_KEYS:
+            raise ValueError(
+                f"max_ranks: неизвестное место {key!r}; "
+                f"допустимо: {', '.join(RANK_KEYS)}"
+            )
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise TypeError(f"max_ranks[{key}]: ожидается целое число")
+        if raw < 1:
+            raise ValueError(f"max_ranks[{key}]: место начинается с 1")
+        cleaned[key] = raw
+    return cleaned
+
+
+def _passes(
+    scores: dict[str, float | None],
+    ranks: dict[str, int | None],
+    min_scores: dict[str, float],
+    max_ranks: dict[str, int],
+) -> bool:
+    """Проверка версии по фильтрам модели: и коэффициенты, и места."""
+    for key, minimum in min_scores.items():
+        value = scores.get(key)
+        if value is None or float(value) < minimum:
+            return False
+    for key, limit in max_ranks.items():
+        rank = ranks.get(key)
+        if rank is None or int(rank) > limit:
+            return False
+    return True
+
+
 class MemoryService:
     def __init__(
         self,
@@ -148,8 +259,12 @@ class MemoryService:
             embeddings_timeout=settings.embeddings_timeout,
             rerank_timeout=settings.rerank_timeout,
             capabilities_ttl=settings.capabilities_ttl,
+            user_agent=settings.user_agent,
         )
         self.searcher = Searcher(self.store, settings)
+        # Прошлые версии неизменяемы, поэтому их векторы можно кэшировать:
+        # поиск не платит за них повторно, пока служба не перезапущена.
+        self._revision_vectors: dict[int, VectorSet] = {}
 
     async def close(self) -> None:
         await self.client.close()
@@ -411,16 +526,32 @@ class MemoryService:
             {
                 "version": stats.get("version"),
                 "device": stats.get("device"),
-                "model": stats.get("model"),
+                "model": stats.get("model_name") or stats.get("model"),
                 "capabilities": stats.get("capabilities") or [],
-                "rerank": stats.get("rerank"),
+                "rerank": bool(stats.get("reranker_loaded"))
+                and not stats.get("reranker_failed"),
+                "warming": stats.get("warming"),
+                "model_error": stats.get("model_error"),
             }
         )
         return payload
 
     # ---------- чтение ----------
 
-    def get_lesson(self, lesson_id: int, *, include_history: bool = False) -> dict:
+    def get_lesson(
+        self,
+        lesson_id: int,
+        *,
+        include_history: bool = False,
+        revision: int | None = None,
+    ) -> dict:
+        if revision is not None:
+            if not isinstance(revision, int) or isinstance(revision, bool):
+                raise TypeError("revision: ожидается целое число")
+            payload = self.store.revision(lesson_id, revision)
+            if payload is None:
+                raise ValueError(f"версия {revision} урока {lesson_id} не найдена")
+            return payload
         lesson = self.store.get(lesson_id)
         if lesson is None:
             raise ValueError(f"урок {lesson_id} не найден")
@@ -456,11 +587,22 @@ class MemoryService:
         }
 
     async def search(
-        self, query: str, *, limit: int = 5, tags: list[str] | None = None
+        self,
+        query: str,
+        *,
+        limit: int | None = None,
+        tags: list[str] | None = None,
+        compact: bool = False,
+        min_scores: dict[str, float] | None = None,
+        max_ranks: dict[str, int] | None = None,
     ) -> dict:
         query = _text(query, name="query", limit=MAX_QUERY, required=True)
-        limit = _limit(limit, default=5)
+        if limit is not None:
+            limit = _limit(limit, default=5)
+        score_filters = _score_filters(min_scores)
+        rank_filters = _rank_filters(max_ranks)
         normalization = _tags(tags)
+        tokens = tuple(query_tokens(query))
         vector, mode = await self._encode([query])
         payload: dict[str, object] = {
             "query": query,
@@ -480,7 +622,7 @@ class MemoryService:
             )
 
         ranked = await anyio.to_thread.run_sync(
-            lambda: self.searcher.rank(vector, normalization)
+            lambda: self.searcher.rank(vector, normalization, tokens)
         )
         if ranked is None:
             payload["total_lessons"] = self.store.count()
@@ -536,20 +678,80 @@ class MemoryService:
                         rank_colbert=candidate.rank_colbert,
                         rrf=candidate.rrf,
                         rerank=by_id.get(candidate.lesson_id),
+                        lexical=candidate.lexical,
+                        rank_lexical=candidate.rank_lexical,
+                        exact=candidate.exact,
                     )
                     for candidate in shortlist
                 ]
-                shortlist.sort(
-                    key=lambda item: (
-                        item.rerank if item.rerank is not None else float("-inf"),
-                        item.rrf,
-                    ),
-                    reverse=True,
+        if compact:
+            payload["min_rerank"] = self.settings.min_rerank
+            results, below, filtered = await self._version_groups(
+                shortlist,
+                lessons,
+                vector,
+                query,
+                tokens,
+                degraded,
+                min_scores=score_filters,
+                max_ranks=rank_filters,
+                limit=limit,
+            )
+            payload["results"] = results
+            payload["below_threshold"] = below
+            payload["filtered"] = filtered
+            if not results:
+                if filtered:
+                    payload["hint"] = (
+                        f"Фильтры отсеяли все версии ({filtered}): ослабь "
+                        "min_scores и max_ranks или убери их."
+                    )
+                elif scores:
+                    payload["hint"] = (
+                        "Подходящих уроков нет: все версии ниже порога "
+                        f"релевантности {self.settings.min_rerank}. Переформулируй "
+                        "запрос — другие слова, точный термин или фраза; для обзора "
+                        "темы листай memory_list_lessons."
+                    )
+            return payload
+
+        # Панели нужен один урок на строку, поэтому здесь порог и порядок
+        # считаются по верхней версии урока; агенту версии отдаёт compact.
+        if scores:
+            # Точное слово — сильнее смысловой близости: реранкер может
+            # счесть редкий технический токен шумом, но урок с ним нужен.
+            shortlist.sort(
+                key=lambda item: (
+                    item.exact,
+                    item.rerank if item.rerank is not None else float("-inf"),
+                    item.rrf,
+                ),
+                reverse=True,
+            )
+            threshold = self.settings.min_rerank
+            kept = [
+                candidate
+                for candidate in shortlist
+                if candidate.exact
+                or (
+                    candidate.rerank is not None
+                    and candidate.rerank >= threshold
                 )
+            ]
+            payload["min_rerank"] = threshold
+            payload["below_threshold"] = len(shortlist) - len(kept)
+            shortlist = kept
+        chosen = shortlist if limit is None else shortlist[:limit]
         payload["results"] = [
             self._result(candidate, lessons.get(candidate.lesson_id))
-            for candidate in shortlist[:limit]
+            for candidate in chosen
         ]
+        if scores and not payload["results"]:
+            payload["hint"] = (
+                "Подходящих уроков нет: все кандидаты ниже порога релевантности "
+                f"{self.settings.min_rerank}. Переформулируй запрос — другие слова, "
+                "точный термин или фраза; для обзора темы листай memory_list_lessons."
+            )
         return payload
 
     def stats(self) -> dict:
@@ -569,6 +771,7 @@ class MemoryService:
             "colbert_max_tokens": self.settings.colbert_max_tokens,
             "candidate_limit": self.settings.candidate_limit,
             "rerank_limit": self.settings.rerank_limit,
+            "min_rerank": self.settings.min_rerank,
         }
 
     # ---------- служебное ----------
@@ -604,11 +807,13 @@ class MemoryService:
 
     @staticmethod
     def _result(candidate: Candidate, lesson: Lesson | None) -> dict:
-        payload = lesson.as_dict() if lesson else {"id": candidate.lesson_id}
+        """Полный урок для панели: агент получает версии, а не урок."""
+        payload = lesson.as_dict() if lesson is not None else {"id": candidate.lesson_id}
         payload["scores"] = {
             "dense": round(candidate.dense, 6),
             "sparse": round(candidate.sparse, 6),
             "colbert": None if candidate.colbert is None else round(candidate.colbert, 6),
+            "lexical": round(candidate.lexical, 6),
             "rrf": round(candidate.rrf, 8),
             "rerank": None if candidate.rerank is None else round(candidate.rerank, 6),
         }
@@ -616,8 +821,287 @@ class MemoryService:
             "dense": candidate.rank_dense,
             "sparse": candidate.rank_sparse,
             "colbert": candidate.rank_colbert,
+            "lexical": candidate.rank_lexical,
         }
+        if candidate.exact:
+            payload["exact_match"] = True
         return payload
+
+    @staticmethod
+    def _revision_text(revision: dict[str, object]) -> str:
+        links = tuple(
+            Link(
+                url=str(item.get("url", "")),
+                description=str(item.get("description", "")),
+            )
+            for item in revision["links"]  # type: ignore[union-attr]
+        )
+        return embedding_text(
+            LessonInput(
+                title=str(revision["title"]),
+                lesson=str(revision["lesson"]),
+                situation=str(revision["situation"]),
+                action=str(revision["action"]),
+                outcome=str(revision["outcome"]),
+                tags=tuple(str(tag) for tag in revision["tags"]),  # type: ignore[union-attr]
+                links=links,
+            )
+        )
+
+    @staticmethod
+    def _lesson_scores(candidate: Candidate) -> dict[str, float | None]:
+        """Коэффициенты версии, которая лежит в самом уроке: из общего индекса."""
+        return {
+            "dense": round(candidate.dense, 6),
+            "sparse": round(candidate.sparse, 6),
+            "colbert": None if candidate.colbert is None else round(candidate.colbert, 6),
+            "lexical": round(candidate.lexical, 6),
+            "rrf": 0.0,
+            "rerank": None if candidate.rerank is None else round(candidate.rerank, 6),
+        }
+
+    @staticmethod
+    def _version_scores(
+        revision: dict[str, object],
+        vector: VectorSet | None,
+        query: VectorSet,
+        tokens: tuple[str, ...],
+    ) -> tuple[dict[str, float | None], bool]:
+        lexical, exact = _revision_lexical(revision, tokens)
+        dense = sparse = colbert = None
+        if vector is not None:
+            dense = round(dense_score(vector.dense, query.dense), 6)
+            sparse = round(
+                sparse_score(
+                    vector.sparse_indices,
+                    vector.sparse_values,
+                    query.sparse_indices,
+                    query.sparse_values,
+                ),
+                6,
+            )
+            colbert_value = colbert_score(query.colbert, vector.colbert)
+            colbert = None if colbert_value is None else round(colbert_value, 6)
+        return (
+            {
+                "dense": dense,
+                "sparse": sparse,
+                "colbert": colbert,
+                "lexical": round(lexical, 6),
+                "rrf": 0.0,
+                "rerank": None,
+            },
+            exact,
+        )
+
+    def _attach_rrf(self, rows: list[dict[str, object]]) -> None:
+        """Все коэффициенты: RRF и места по каналам — уже по версиям."""
+        channels = SCORE_CHANNELS
+        for row in rows:
+            row["ranks"] = {channel: None for channel in channels}
+            scores = row["scores"]
+            if isinstance(scores, dict):
+                scores["rrf"] = 0.0
+        for channel in channels:
+            ranked: list[tuple[int, float]] = []
+            for index, row in enumerate(rows):
+                scores = row["scores"]
+                if not isinstance(scores, dict):
+                    continue
+                value = scores.get(channel)
+                if value is None:
+                    continue
+                # Точные слова — не «место среди нулей»: нет совпадения, нет и ранга.
+                if channel == "lexical" and float(value) <= 0.0:
+                    continue
+                ranked.append((index, float(value)))
+            ranked.sort(key=lambda item: -item[1])
+            for rank, (index, _value) in enumerate(ranked, start=1):
+                row = rows[index]
+                ranks = row["ranks"]
+                scores = row["scores"]
+                if isinstance(ranks, dict) and isinstance(scores, dict):
+                    ranks[channel] = rank
+                    scores["rrf"] = float(scores["rrf"]) + 1.0 / (
+                        self.settings.rrf_k + rank
+                    )
+        for row in rows:
+            scores = row["scores"]
+            if isinstance(scores, dict):
+                scores["rrf"] = round(float(scores["rrf"]), 8)
+
+    @staticmethod
+    def _attach_rerank_rank(rows: list[dict[str, object]]) -> None:
+        """Место по реранкеру: им же задан порядок версий в выдаче."""
+        for rank, row in enumerate(
+            sorted(rows, key=_version_order, reverse=True), start=1
+        ):
+            scores = row["scores"]
+            ranks = row["ranks"]
+            if (
+                isinstance(scores, dict)
+                and isinstance(ranks, dict)
+                and scores.get("rerank") is not None
+            ):
+                ranks["rerank"] = rank
+
+    async def _version_groups(
+        self,
+        chosen: list[Candidate],
+        lessons: dict[int, Lesson | None],
+        query: VectorSet,
+        query_text: str,
+        tokens: tuple[str, ...],
+        degraded: list[str],
+        *,
+        min_scores: dict[str, float],
+        max_ranks: dict[str, int],
+        limit: int | None,
+    ) -> tuple[list[dict[str, object]], int, int]:
+        """Урок — корень, его версии — вложенный список по реранкеру.
+
+        Ни одна версия не объявлена главной: урок попадает в выборку по
+        сохранённому тексту, а дальше отдаются все его версии, которые проходят
+        порог релевантности и фильтры модели. Реранкер оценивает каждую версию
+        против запроса и задаёт порядок; остальные коэффициенты остаются.
+        """
+        entries: list[tuple[Candidate, Lesson, dict[str, object] | None]] = []
+        revision_texts: dict[int, str] = {}
+        for candidate in chosen:
+            lesson = lessons.get(candidate.lesson_id)
+            if lesson is None:
+                continue
+            entries.append((candidate, lesson, None))
+            for revision in self.store.revisions(candidate.lesson_id):
+                revision_id = int(revision["id"])
+                revision_texts[revision_id] = self._revision_text(revision)
+                entries.append((candidate, lesson, revision))
+        if not entries:
+            return [], 0, 0
+
+        missing: list[dict[str, object]] = []
+        texts: list[str] = []
+        vectors: dict[int, VectorSet] = {}
+        for _candidate, _lesson, revision in entries:
+            if revision is None:
+                continue
+            revision_id = int(revision["id"])
+            cached = self._revision_vectors.get(revision_id)
+            if cached is not None:
+                vectors[revision_id] = cached
+            else:
+                missing.append(revision)
+                texts.append(revision_texts[revision_id])
+        if texts:
+            try:
+                encoded, _mode = await self._encode_texts(texts)
+            except ValueError as error:
+                degraded.append(f"versions: прошлые версии без векторов: {error}")
+            else:
+                for revision, vector in zip(missing, encoded, strict=True):
+                    revision_id = int(revision["id"])
+                    vectors[revision_id] = vector
+                    self._revision_vectors[revision_id] = vector
+
+        has_revisions = any(revision is not None for _c, _l, revision in entries)
+        reranked: dict[str, float] = {}
+        if has_revisions:
+            # Переранжируем только прошлые версии: живой урок уже оценён общим
+            # проходом, его текст тот же. Так поиск платит за историю, а не
+            # пересчитывает заново всю верхушку.
+            pairs: list[tuple[str, str]] = []
+            for _candidate, _lesson, revision in entries:
+                if revision is None:
+                    continue
+                revision_id = int(revision["id"])
+                pairs.append((f"r{revision_id}", revision_texts[revision_id]))
+            scores, reason = await self.client.rerank(query_text, pairs)
+            if scores is None:
+                degraded.append(f"versions rerank: {reason}")
+            else:
+                reranked = {
+                    identifier: float(score)
+                    for (identifier, _text), score in zip(pairs, scores, strict=True)
+                }
+
+        rows: list[dict[str, object]] = []
+        for candidate, lesson, revision in entries:
+            if revision is None:
+                row_scores = self._lesson_scores(candidate)
+                row: dict[str, object] = {
+                    "lesson_id": lesson.id,
+                    "revision": None,
+                    "title": lesson.title,
+                    "tags": list(lesson.tags),
+                    "created_at": lesson.created_at,
+                    "updated_at": lesson.updated_at,
+                    "archived_at": None,
+                    "scores": row_scores,
+                }
+                if candidate.exact:
+                    row["exact_match"] = True
+            else:
+                revision_id = int(revision["id"])
+                row_scores, exact = self._version_scores(
+                    revision, vectors.get(revision_id), query, tokens
+                )
+                combined = reranked.get(f"r{revision_id}")
+                if combined is not None:
+                    row_scores["rerank"] = round(combined, 6)
+                row = {
+                    "lesson_id": lesson.id,
+                    "revision": revision_id,
+                    "title": str(revision["title"]),
+                    "tags": list(revision["tags"]),  # type: ignore[arg-type]
+                    "created_at": revision["created_at"],
+                    "updated_at": revision["updated_at"],
+                    "archived_at": revision["archived_at"],
+                    "scores": row_scores,
+                }
+                if exact:
+                    row["exact_match"] = True
+            rows.append(row)
+        self._attach_rrf(rows)
+        self._attach_rerank_rank(rows)
+
+        threshold = self.settings.min_rerank
+        admitted: list[dict[str, object]] = []
+        below = 0
+        for row in rows:
+            scores = row["scores"]
+            rerank = scores.get("rerank") if isinstance(scores, dict) else None
+            if row.get("exact_match") or rerank is None or float(rerank) >= threshold:
+                admitted.append(row)
+            else:
+                below += 1
+        kept: list[dict[str, object]] = []
+        for row in admitted:
+            scores = row["scores"]
+            ranks = row["ranks"]
+            if (
+                isinstance(scores, dict)
+                and isinstance(ranks, dict)
+                and _passes(scores, ranks, min_scores, max_ranks)
+            ):
+                kept.append(row)
+        filtered = len(admitted) - len(kept)
+
+        kept.sort(key=_version_order, reverse=True)
+        grouped: dict[int, list[dict[str, object]]] = {}
+        for row in kept:
+            lesson_id = int(row.pop("lesson_id"))
+            grouped.setdefault(lesson_id, []).append(row)
+        items = list(grouped.items())
+        if limit is not None:
+            items = items[:limit]
+        return (
+            [
+                {"lesson_id": lesson_id, "versions": versions}
+                for lesson_id, versions in items
+            ],
+            below,
+            filtered,
+        )
 
 
 def _limit(value: int, *, default: int) -> int:
