@@ -47,6 +47,15 @@ def test_instructions_teach_self_learning_and_errors():
     assert "истори" in text
 
 
+def test_instructions_do_not_crown_a_version():
+    text = INSTRUCTIONS.casefold()
+    # Ни одна версия не «главная»: ревизия — маркер хранения, а выбор за агентом.
+    assert "не главная" in text
+    assert "не «текущая»" in text
+    assert "не бери первую автоматически" in text
+    assert "сравни" in text
+
+
 async def test_history_tool_reports_dated_versions(built):
     server, _service = built
 

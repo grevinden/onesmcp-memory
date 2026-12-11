@@ -51,7 +51,7 @@ docker run -d --name onesmcp-memory \
   -p 127.0.0.1:49510:49510 \
   -v memory-data:/data \
   -e ONESMCP_MEMORY_EMBEDDINGS_URL=http://onesmcp-embeddings:60174 \
-  ghcr.io/grevinden/onesmcp-memory:0.5.0
+  ghcr.io/grevinden/onesmcp-memory:0.5.1
 ```
 
 Или через `docker-compose.yml` из репозитория:
@@ -78,7 +78,7 @@ docker compose up -d
 Живая проверка образа (нужен Docker; вычислитель не требуется):
 
 ```bash
-uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.0
+uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.1
 ```
 
 Скрипт поднимает контейнер, ждёт `/health`, подключается MCP-клиентом, проверяет
