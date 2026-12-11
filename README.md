@@ -51,7 +51,7 @@ docker run -d --name onesmcp-memory \
   -p 127.0.0.1:49510:49510 \
   -v memory-data:/data \
   -e ONESMCP_MEMORY_EMBEDDINGS_URL=http://onesmcp-embeddings:60174 \
-  ghcr.io/grevinden/onesmcp-memory:0.5.1
+  ghcr.io/grevinden/onesmcp-memory:0.5.2
 ```
 
 Или через `docker-compose.yml` из репозитория:
@@ -78,7 +78,7 @@ docker compose up -d
 Живая проверка образа (нужен Docker; вычислитель не требуется):
 
 ```bash
-uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.1
+uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.2
 ```
 
 Скрипт поднимает контейнер, ждёт `/health`, подключается MCP-клиентом, проверяет
@@ -168,7 +168,7 @@ Get-Service onesmcp-memory
 
 | Инструмент | Что делает |
 | --- | --- |
-| `memory_add_lesson` | Сохранить урок; обязательны `title` и `lesson`, `links` — связанные ссылки |
+| `memory_add_lesson` | Сохранить урок; обязательны `title` и `lesson`, `links` — связанные ссылки. Дубликат — только полное совпадение всех полей; при совпадении `title` и `lesson` вернётся `similar_to` |
 | `memory_search` | Найти уроки по смыслу; `limit` 1…50 ограничивает число уроков, отдаются все версии каждого с оценками |
 | `memory_get_lesson` | Показать урок по id; `revision=<id>` — прошлая версия из выдачи, `include_history=true` добавит все версии |
 | `memory_history` | История правок урока с датами замены |
@@ -244,8 +244,9 @@ Get-Service onesmcp-memory
 уверенные совпадения, а `{"max_ranks": {"rerank": 3}}` — первые три версии
 ответа. Неизвестный коэффициент — ошибка инструмента, а не тихий пропуск.
 
-`mode` перечисляет то, что реально работало; `degraded` — причины, по которым
-чего-то не было. Пустой `degraded` означает полный набор. `min_rerank` —
+`total_lessons` — сколько уроков в базе, `candidates` — сколько прошло отбор до
+реранка. `mode` перечисляет то, что реально работало; `degraded` — причины, по
+которым чего-то не было. Пустой `degraded` означает полный набор. `min_rerank` —
 порог после переранжирования: версии ниже него не показываются,
 `below_threshold` — сколько отброшено порогом, `filtered` — сколько отсеяли
 фильтры модели. `exact_match` отмечает версию, в которой все слова запроса
@@ -312,6 +313,11 @@ uv run python scripts/verify_ui.py --url http://127.0.0.1:49510
 - ColBERT недоступен, если звено расчёта старше 0.1.14 или это родная
   `mcp_embeddings`. Поиск тогда работает без late interaction и сообщает об
   этом в `degraded`.
+- Реранкер считает каждую пару «запрос — текст» отдельно: при том же наборе
+  кандидатов повторный запрос даёт те же числа. Смена набора меняет скор в
+  пределах примерно `3·10⁻⁴` (шум fp16), поэтому жёсткий `min_scores` у самой
+  границы может переключиться после правки базы; порог `MIN_RERANK` от этого
+  не зависит.
 - Урок попадает в поиск по тексту, который лежит в нём самом; прошлые версии
   в короткий список не тянут. Если слово есть только в старой версии, урок
   найдётся по другим словам запроса или через `memory_list_lessons`, а

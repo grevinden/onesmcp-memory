@@ -372,3 +372,36 @@ async def test_exact_token_survives_threshold_and_sorts_first(
     # Фильтр модели строгий: exact_match не обходит нижнюю границу.
     assert [item["lesson_id"] for item in strict["results"]] == [other["id"]]
     assert strict["filtered"] >= 1
+
+
+async def test_duplicate_requires_every_field_including_links(service: MemoryService):
+    """Дубликат — только полное совпадение: ссылка входит в текст урока."""
+    first = await service.add_lesson(
+        title="Автономный сервер",
+        lesson="Пароль передаётся из файла.",
+        tags=["1С", "ibsrv"],
+        links=[{"url": "https://example.com/doc", "description": "Документация"}],
+    )
+
+    without_link = await service.add_lesson(
+        title="Автономный сервер",
+        lesson="Пароль передаётся из файла.",
+        tags=["1С", "ibsrv"],
+    )
+    copy = await service.add_lesson(
+        title="Автономный сервер",
+        lesson="Пароль передаётся из файла.",
+        tags=["1С", "ibsrv"],
+        links=[{"url": "https://example.com/doc", "description": "Документация"}],
+    )
+
+    assert without_link["duplicate"] is False
+    assert without_link["id"] != first["id"]
+    # Сосед по заголовку и выводу виден сразу: возможно, это правка, не новый урок.
+    assert without_link["similar_to"] == first["id"]
+    assert copy["duplicate"] is True
+    assert copy["id"] == first["id"]
+    assert "similar_to" not in copy
+
+    other = await service.add_lesson(title="Другое", lesson="О другом")
+    assert "similar_to" not in other

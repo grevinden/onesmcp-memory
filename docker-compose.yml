@@ -7,7 +7,7 @@
 # раскомментируйте `build: .` и закомментируйте `image:`.
 services:
   memory:
-    image: ghcr.io/grevinden/onesmcp-memory:0.5.1
+    image: ghcr.io/grevinden/onesmcp-memory:0.5.2
     # build: .
     container_name: onesmcp-memory
     restart: unless-stopped

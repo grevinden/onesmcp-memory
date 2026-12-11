@@ -345,6 +345,21 @@ class Store:
             ).fetchone()
         return self._lesson(row) if row else None
 
+    def find_same_text(self, title: str, lesson: str) -> Lesson | None:
+        """Урок с тем же заголовком и выводом: повод проверить, не правка ли это.
+
+        Не дубликат: остальные поля (ситуация, действие, результат, метки,
+        ссылки) могли отличаться, и это законный отдельный урок. Но агент
+        должен увидеть соседа, а не узнать о нём только после чтения базы.
+        """
+        with self._lock:
+            row = self._con.execute(
+                "SELECT * FROM lessons WHERE title = ? AND lesson = ? "
+                "ORDER BY id LIMIT 1",
+                (title.strip(), lesson.strip()),
+            ).fetchone()
+        return self._lesson(row) if row else None
+
     def _filter(
         self, tags: Iterable[str] | None, query: str | None
     ) -> tuple[str, list[object]]:

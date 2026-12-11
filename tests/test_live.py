@@ -197,3 +197,41 @@ async def test_live_threshold_gives_honest_empty(tmp_path):
     )
     assert payload["results"] == []
     assert "порог" in payload["hint"].casefold()
+
+
+async def test_live_rerank_scores_do_not_depend_on_batch(tmp_path):
+    """Скор пары не зависит от соседей и порядка: min_scores сравнимы."""
+    await _compute()
+    client = EmbeddingsClient(
+        LIVE_URL, capabilities_ttl=1.0, user_agent=TEST_USER_AGENT
+    )
+    query = "запуск автономного сервера 1С ibsrv пароль"
+    base = [
+        "Урок: запуск автономного сервера ibsrv, пароль из файла.",
+        "Урок: настройка расписания обмена между узлами.",
+        "Урок: регистрация базы в кластере серверов 1С.",
+    ]
+    extra = [
+        f"Урок номер {index}: заметка про обслуживание сервера и резервные копии."
+        for index in range(40)
+    ]
+    try:
+        small = [(f"b{index}", text) for index, text in enumerate(base)]
+        big = small + [(f"e{index}", text) for index, text in enumerate(extra)]
+        reversed_big = list(reversed(big))
+        first, _ = await client.rerank(query, small)
+        second, _ = await client.rerank(query, big)
+        third, _ = await client.rerank(query, reversed_big)
+    finally:
+        await client.close()
+
+    assert first is not None and second is not None and third is not None
+    print(
+        f"\nrerank: 3 пары {first[0]:.6f}, 43 пары {second[0]:.6f}, "
+        f"обратный порядок {third[-1]:.6f}"
+    )
+    # Скор пары попарный: соседи и порядок дают только шум вычислений
+    # (около 3e-4 на fp16), а не сдвиг шкалы. Значит min_scores сравнимы
+    # между запросами, но побитового равенства нет.
+    assert abs(second[0] - first[0]) < 0.002
+    assert abs(third[-1] - second[0]) < 0.002

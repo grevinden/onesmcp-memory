@@ -302,14 +302,20 @@ class MemoryService:
                 "representations": [],
             }
         vector, mode = await self._encode([embedding_text(item)])
+        # Сосед по заголовку и выводу: не дубликат (остальные поля могли
+        # отличаться), но агенту полезно знать, что рядом уже есть урок.
+        similar = self.store.find_same_text(item.title, item.lesson)
         lesson_id = self.store.add(item, vector, digest)
-        return {
+        response = {
             "id": lesson_id,
             "duplicate": False,
             "representations": list(vector.representations),
             "mode": mode,
             "colbert_tokens": len(vector.colbert or []),
         }
+        if similar is not None:
+            response["similar_to"] = similar.id
+        return response
 
     async def update_lesson(
         self,
