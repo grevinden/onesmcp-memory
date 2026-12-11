@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from onesmcp_memory.config import Settings
-from onesmcp_memory.service import MemoryService
+from onesmcp_memory.service import MemoryService, _embed_hash, _lesson_input
 from onesmcp_memory.vectors import EmbeddingsError
 from tests.conftest import FakeClient
 
@@ -22,6 +22,7 @@ async def test_add_and_get(service: MemoryService):
     result = await service.add_lesson(**LESSON)
 
     assert result["duplicate"] is False
+    assert result["created"] is True
     assert result["mode"] == "dense+sparse+colbert"
     assert result["representations"] == ["dense", "sparse", "colbert"]
     assert result["colbert_tokens"] > 0
@@ -36,9 +37,34 @@ async def test_duplicate_is_reported(service: MemoryService, fake_client: FakeCl
     second = await service.add_lesson(**LESSON)
 
     assert second["duplicate"] is True
+    assert second["created"] is False
     assert second["id"] == first["id"]
     assert len(fake_client.encode_calls) == 1
     assert service.store.count() == 1
+
+
+async def test_stale_hash_finds_same_content(
+    service: MemoryService, fake_client: FakeClient
+):
+    """Хеш от прежней версии текста не должен рождать второй урок.
+
+    ``embed_hash`` считается по тексту, который уходил в модель. Текст менялся
+    между версиями (например, со ссылками), поэтому у старых записей хеш может
+    не совпадать с текущим. Содержимое при этом то же — и второй записи быть
+    не должно.
+    """
+    first = await service.add_lesson(**LESSON)
+    service.store.set_embed_hash(first["id"], "хеш-из-прежней-версии")
+
+    second = await service.add_lesson(**LESSON)
+
+    assert second["duplicate"] is True
+    assert second["created"] is False
+    assert second["id"] == first["id"]
+    assert len(fake_client.encode_calls) == 1
+    assert service.store.count() == 1
+    expected = _embed_hash(_lesson_input(**LESSON))
+    assert service.store.find_by_hash(expected).id == first["id"]
 
 
 async def test_update_replaces_fields(service: MemoryService):

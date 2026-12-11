@@ -21,7 +21,7 @@ MCP-служба памяти уроков агента. Хранит уроки
 - честная деградация: если звено расчёта старое и не умеет ColBERT, в ответе
   поиска есть `mode` и `degraded` — подмены и молчания нет;
 - точный дубль не создаётся: повторный `memory_add_lesson` возвращает
-  `duplicate: true` и существующий id;
+  `duplicate: true`, `created: false` и id существующего урока;
 - обновление урока пересчитывает все представления, а прошлая версия остаётся
   в истории с id и датой замены; поиск отдаёт все версии урока, не выбирая
   главную;
@@ -51,7 +51,7 @@ docker run -d --name onesmcp-memory \
   -p 127.0.0.1:49510:49510 \
   -v memory-data:/data \
   -e ONESMCP_MEMORY_EMBEDDINGS_URL=http://onesmcp-embeddings:60174 \
-  ghcr.io/grevinden/onesmcp-memory:0.5.3
+  ghcr.io/grevinden/onesmcp-memory:0.5.4
 ```
 
 Или через `docker-compose.yml` из репозитория:
@@ -78,7 +78,7 @@ docker compose up -d
 Живая проверка образа (нужен Docker; вычислитель не требуется):
 
 ```bash
-uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.3
+uv run python scripts/verify_container.py --image ghcr.io/grevinden/onesmcp-memory:0.5.4
 ```
 
 Скрипт поднимает контейнер, ждёт `/health`, подключается MCP-клиентом, проверяет
@@ -168,7 +168,7 @@ Get-Service onesmcp-memory
 
 | Инструмент | Что делает |
 | --- | --- |
-| `memory_add_lesson` | Сохранить урок; обязательны `title` и `lesson`, `links` — связанные ссылки. Дубликат — только полное совпадение всех полей; при совпадении `title` и `lesson` вернётся `similar_to` |
+| `memory_add_lesson` | Сохранить урок; обязательны `title` и `lesson`, `links` — связанные ссылки. Дубликат — только полное совпадение всех полей; при совпадении `title` и `lesson` вернётся `similar_to`. `duplicate=true` и `created=false` значат «вернулся существующий id», а не «создана запись» |
 | `memory_search` | Найти уроки по смыслу; `limit` 1…50 ограничивает число уроков, отдаются все версии каждого с оценками |
 | `memory_get_lesson` | Показать урок по id; `revision=<id>` — прошлая версия из выдачи, `include_history=true` добавит все версии. Прошлая версия называет себя и `id`, и `revision` |
 | `memory_history` | История правок урока с датами замены |

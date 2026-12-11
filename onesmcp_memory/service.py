@@ -294,10 +294,18 @@ class MemoryService:
         )
         digest = _embed_hash(item)
         existing = self.store.find_by_hash(digest)
+        if existing is None:
+            # Хеш мог быть посчитан прежней версией текста (до ссылок) или
+            # переписан вручную. Сверяем содержимое, чтобы старый урок не
+            # превратился в дубль с новым id.
+            existing = self.store.find_same_content(item)
+            if existing is not None:
+                self.store.set_embed_hash(existing.id, digest)
         if existing is not None:
             return {
                 "id": existing.id,
                 "duplicate": True,
+                "created": False,
                 "message": "такой урок уже сохранён — ничего не добавлено",
                 "representations": [],
             }
@@ -309,6 +317,7 @@ class MemoryService:
         response = {
             "id": lesson_id,
             "duplicate": False,
+            "created": True,
             "representations": list(vector.representations),
             "mode": mode,
             "colbert_tokens": len(vector.colbert or []),

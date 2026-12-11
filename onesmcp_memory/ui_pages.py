@@ -331,7 +331,10 @@ async def search_page() -> None:
         with ui.element("div").classes("search-panel fade-in w-full"):
             with ui.row().classes("w-full items-center gap-3 no-wrap"):
                 search_input = (
-                    ui.input(placeholder="Опишите ситуацию: ошибка, инструмент, задача…")
+                    ui.input(
+                        value=initial,
+                        placeholder="Опишите ситуацию: ошибка, инструмент, задача…",
+                    )
                     .props("borderless dense debounce=450")
                     .classes("search-input col-grow")
                 )
@@ -416,8 +419,10 @@ async def search_page() -> None:
         search_button.on_click(run_search)
 
         if initial:
-            search_input.value = initial
-            await run_search()
+            # Поиск идёт секунды, а NiceGUI строит страницу не дольше
+            # response_timeout (3 с). Ждать его внутри построения нельзя:
+            # страница отдаётся сразу, поиск стартует после подключения клиента.
+            ui.timer(0.05, run_search, once=True, immediate=False)
         else:
             with results:
                 empty_state(

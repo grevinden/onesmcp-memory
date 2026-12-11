@@ -345,6 +345,47 @@ class Store:
             ).fetchone()
         return self._lesson(row) if row else None
 
+    def find_same_content(self, lesson: LessonInput) -> Lesson | None:
+        """Найти урок с тем же содержимым, даже если хеш у него устарел.
+
+        ``embed_hash`` считается по тексту, который уходил в модель. Этот
+        текст менялся между версиями (например, со ссылками), поэтому у старых
+        записей хеш может не совпадать с текущим. Сравнение по полям — вторая
+        линия: метки и ссылки считаются множествами, их порядок не важен.
+        """
+        with self._lock:
+            rows = self._con.execute(
+                "SELECT * FROM lessons WHERE title = ? AND lesson = ? "
+                "AND situation = ? AND action = ? AND outcome = ? ORDER BY id",
+                (
+                    lesson.title,
+                    lesson.lesson,
+                    lesson.situation,
+                    lesson.action,
+                    lesson.outcome,
+                ),
+            ).fetchall()
+        tags = sorted(tag.casefold() for tag in lesson.tags)
+        links = sorted((link.url, link.description) for link in lesson.links)
+        for row in rows:
+            candidate = self._lesson(row)
+            if (
+                sorted(tag.casefold() for tag in candidate.tags) == tags
+                and sorted((link.url, link.description) for link in candidate.links)
+                == links
+            ):
+                return candidate
+        return None
+
+    def set_embed_hash(self, lesson_id: int, embed_hash: str) -> None:
+        """Обновить устаревший хеш: содержимое совпало, векторы те же."""
+        with self._lock:
+            self._con.execute(
+                "UPDATE lessons SET embed_hash = ? WHERE id = ?",
+                (embed_hash, lesson_id),
+            )
+            self._con.commit()
+
     def find_same_text(self, title: str, lesson: str) -> Lesson | None:
         """Урок с тем же заголовком и выводом: повод проверить, не правка ли это.
 
